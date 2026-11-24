@@ -79,7 +79,7 @@ from projects.holobrain.scripts.replay_hc_tj_mcap_urdf import (  # noqa: E402
 __all__ = ["main", "run_simulation"]
 
 DEFAULT_DATASET_PATH = (
-    REPOSITORY_ROOT / "projects/holobrain/data/arrow_dataset/hc_tj_261026"
+    REPOSITORY_ROOT / "projects/holobrain/data/arrow_dataset/261118_grasp_chipsnack_newpos"
 )
 DEFAULT_URDF_PATH = (
     REPOSITORY_ROOT / "hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf"
@@ -103,37 +103,56 @@ class SimulationState:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def apply_joint_command(self, message: Any) -> None:
-        """Apply one canonical 17-axis client command instantaneously."""
+        """Apply the 17 control axes from a reset or combined joint command."""
+        names = tuple(message.name)
         positions = np.asarray(message.position, dtype=np.float64)
-        if tuple(message.name) != CONTROL_JOINT_NAMES:
-            raise ValueError("joint command does not use HC-TJ 17-axis order")
-        if positions.shape != (17,) or not np.all(np.isfinite(positions)):
-            raise ValueError("joint command must be finite with shape [17]")
+        if names not in (
+            CONTROL_JOINT_NAMES,
+            (*CONTROL_JOINT_NAMES, "R_ban", "L_ban"),
+        ):
+            raise ValueError(
+                "joint command must use HC-TJ 17-axis order with optional "
+                "trailing R_ban and L_ban"
+            )
+        if (
+            positions.shape != (len(names),)
+            or not np.isfinite(positions).all()
+        ):
+            raise ValueError("joint positions must be finite and match names")
+        # Joint feedback contains only the control axes. The display derives
+        # gripper closure from the separate hand commands.
         with self.lock:
-            self.joint_positions = positions.copy()
+            self.joint_positions = positions[: len(CONTROL_JOINT_NAMES)].copy()
             self.joint_command_count += 1
 
     def apply_hand_command(self, side: str, message: Any) -> None:
-        """Recover the model closure value from one 10-axis hand command."""
+        """Recover closure from the ten hand joints, with an optional label."""
+        names = tuple(message.name)
         positions = np.asarray(message.position, dtype=np.float64)
         if side == "right":
             expected_names = RIGHT_HAND_JOINT_NAMES
             opened, closed = RIGHT_HAND_OPEN, RIGHT_HAND_CLOSED
+            closure_label = "R_ban"
         elif side == "left":
             expected_names = LEFT_HAND_JOINT_NAMES
             opened, closed = LEFT_HAND_OPEN, LEFT_HAND_CLOSED
+            closure_label = "L_ban"
         else:
             raise ValueError("side must be 'right' or 'left'")
-        if tuple(message.name) != expected_names or positions.shape != (10,):
+        if names not in (expected_names, (*expected_names, closure_label)) or (
+            positions.shape != (len(names),)
+        ):
             raise ValueError(
-                f"{side} hand command does not use its 10-axis map"
+                f"{side} hand command must use its 10-axis map with an "
+                f"optional trailing {closure_label} label"
             )
+        # The ROS client appends a binary label alongside the finger positions.
+        finger_positions = positions[: len(expected_names)]
         delta = closed - opened
-        closure = float(
-            np.clip(
-                np.dot(positions - opened, delta) / np.dot(delta, delta), 0, 1
-            )
+        closure = np.dot(finger_positions - opened, delta) / np.dot(
+            delta, delta
         )
+        closure = float(np.clip(closure, 0, 1))
         with self.lock:
             if side == "right":
                 self.right_hand_closure = closure
@@ -311,7 +330,7 @@ def _show_gui(
     urdf_path: Path,
     state: SimulationState,
     preview_getter: Callable[[], np.ndarray],
-    fault_getter: Callable[[], str | None],
+    check_for_failure: Callable[[], None],
 ) -> None:
     """Show the commanded URDF and source RGB-D until the viewer closes."""
     try:
@@ -335,9 +354,7 @@ def _show_gui(
     print("URDF and RGB-D viewers opened; close the URDF viewer to finish.")
 
     def update_scene(_: Any) -> None:
-        fault = fault_getter()
-        if fault is not None:
-            raise RuntimeError(fault)
+        check_for_failure()
         robot.update_cfg(state.urdf_config())
         cv2.imshow("HC-TJ async RGB-D", preview_getter())
         cv2.waitKey(1)
@@ -573,6 +590,16 @@ def run_simulation(
         # 用来中转一道，把observation 发到inference server和接受动作数据
         client = TenActionInferenceClient(config)
 
+        def check_for_failure() -> None:
+            if callback_error:
+                error = callback_error[0]
+                raise RuntimeError(
+                    f"simulator callback failed: {error}"
+                ) from error
+            fault = client.fault
+            if fault is not None:
+                raise RuntimeError(f"HC-TJ client fault: {fault}")
+
         color_pub = driver.create_publisher(
             CompressedImage, topics["color_topic"], reliable
         )
@@ -718,24 +745,18 @@ def run_simulation(
         if no_gui:
             deadline = time.monotonic() + duration_s
             while time.monotonic() < deadline and not publisher_stop.is_set():
-                if client.fault is not None:
-                    raise RuntimeError(f"HC-TJ client fault: {client.fault}")
-                time.sleep(0.05)
+                check_for_failure()
+                publisher_stop.wait(0.05)
         else:
             _show_gui(
                 urdf_path,
                 state,
                 preview_snapshot,
-                lambda: client.fault,
+                check_for_failure,
             )
         publisher_stop.set()
         publisher_thread.join(timeout=2)
-        if callback_error:
-            raise RuntimeError(
-                f"simulator callback failed: {callback_error[0]}"
-            )
-        if client.fault is not None:
-            raise RuntimeError(f"HC-TJ client fault: {client.fault}")
+        check_for_failure()
         summary = state.summary()
         if (
             summary["right_hand_commands"] == 0

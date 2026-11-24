@@ -21,6 +21,9 @@ ordering: ``Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban``. Finger
 values are binary commands: 0 drives the URDF finger joint to its maximum
 position (1.5707 rad), while 1 drives it to its minimum position (0 rad).
 
+Use ``--frame-stride 5`` to replay episode frames 0, 5, 10, and so on
+using their original timestamps. The default stride reads every frame.
+
 Example:
 
 .. code-block:: bash
@@ -79,7 +82,7 @@ def main() -> None:
     args = _parse_args()
     dataset_path = _resolve_dataset_path(args.dataset)
     actions, joints, episode_count = _load_joint_samples(
-        dataset_path, args.episode_index
+        dataset_path, args.episode_index, frame_stride=args.frame_stride
     )
     _print_summary(
         dataset_path,
@@ -128,6 +131,15 @@ def _parse_args() -> argparse.Namespace:
         help="Replay speed multiplier; must be positive (default: 1.0).",
     )
     parser.add_argument(
+        "--frame-stride",
+        type=int,
+        default=1,
+        help=(
+            "Take every Nth episode frame starting at frame 0, keeping "
+            "original timestamps (default: 1)."
+        ),
+    )
+    parser.add_argument(
         "--loop",
         action="store_true",
         help=(
@@ -151,6 +163,8 @@ def _parse_args() -> argparse.Namespace:
         parser.error("--episode-index must be non-negative")
     if args.playback_rate <= 0:
         parser.error("--playback-rate must be positive")
+    if args.frame_stride < 1:
+        parser.error("--frame-stride must be a positive integer")
     if not args.urdf.is_file():
         parser.error(f"URDF does not exist: {args.urdf}")
     return args
@@ -174,9 +188,12 @@ def _resolve_dataset_path(path: Path) -> Path:
 
 
 def _load_joint_samples(
-    dataset_path: Path, episode_index: int
+    dataset_path: Path, episode_index: int, *, frame_stride: int = 1
 ) -> tuple[list[JointSample], list[JointSample], int]:
-    """Load ``actions`` and ``joints`` from one episode of a RODataset."""
+    """Load every ``frame_stride``-th row starting at the episode's first row.
+
+    Each ``actions`` and ``joints`` sample retains its stored timestamp.
+    """
     try:
         from robo_orchard_lab.dataset.robot import RODataset
         from robo_orchard_lab.dataset.robot.db_orm import Episode
@@ -209,7 +226,7 @@ def _load_joint_samples(
 
     actions: list[JointSample] = []
     joints: list[JointSample] = []
-    for row_index in range(begin, end):
+    for row_index in range(begin, end, frame_stride):
         row = dataset[row_index]
         if row["episode_index"] != episode_index:
             raise ValueError(

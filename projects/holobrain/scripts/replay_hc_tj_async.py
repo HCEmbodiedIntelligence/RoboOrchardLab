@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""Replay one Arrow sample through the real client on isolated ROS topics."""
+"""Check the ROS client with one Arrow sample and a local fake server."""
 
 from __future__ import annotations
 import argparse
@@ -33,6 +33,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
+    DEFAULT_JOINT_POSITIONS,
     HcTjAsyncClientConfig,
     _ros_node_class,
 )
@@ -44,8 +45,11 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     RIGHT_HAND_JOINT_NAMES,
 )
 
+__all__ = ["main", "run_replay"]
+
 DEFAULT_DATASET_PATH = (
-    REPOSITORY_ROOT / "projects/holobrain/data/arrow_dataset/hc_tj_260818_fix"
+    REPOSITORY_ROOT
+    / "projects/holobrain/data/arrow_dataset/261118_grasp_chipsnack_newpos"
 )
 TOPIC_PREFIX = "/holobrain_hc_tj_replay"
 
@@ -109,10 +113,15 @@ def _extrinsics_json(zhi_to_eye_mat: np.ndarray) -> str:
 
 
 def run_replay(dataset_path: Path, port: int) -> None:
-    """Run an isolated replay and verify deployment invariants."""
+    """Verify legacy ROS control on isolated topics with a fake HTTP server.
+
+    Args:
+        dataset_path (Path): Arrow dataset providing RGB-D and instruction.
+        port (int): Loopback port on which to start the fake server.
+    """
     import cv2
     import rclpy
-    from rclpy.executors import MultiThreadedExecutor
+    from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from sensor_msgs.msg import CompressedImage, JointState
@@ -128,6 +137,7 @@ def run_replay(dataset_path: Path, port: int) -> None:
     rclpy.init()
     observer = Node("holobrain_hc_tj_replay_driver")
     reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+    hand_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
     latched = QoSProfile(
         depth=1,
         reliability=ReliabilityPolicy.RELIABLE,
@@ -181,15 +191,17 @@ def run_replay(dataset_path: Path, port: int) -> None:
         JointState,
         topics["right_hand_topic"],
         lambda message: received["right"].append(message),
-        reliable,
+        hand_qos,
     )
     observer.create_subscription(
         JointState,
         topics["left_hand_topic"],
         lambda message: received["left"].append(message),
-        reliable,
+        hand_qos,
     )
-    executor = MultiThreadedExecutor(num_threads=4)
+    # Inference already uses a worker. Serial ROS callbacks avoid adding
+    # thread scheduling overhead to the control-rate measurement.
+    executor = SingleThreadedExecutor()
     executor.add_node(observer)
     executor.add_node(client)
     executor_thread = threading.Thread(target=executor.spin, daemon=True)
@@ -201,6 +213,12 @@ def run_replay(dataset_path: Path, port: int) -> None:
         )
         if not color_ok or not depth_ok:
             raise RuntimeError("failed to encode replay images")
+        color = CompressedImage()
+        color.format = "jpeg"
+        color.data = color_data.tobytes()
+        depth = CompressedImage()
+        depth.format = "16UC1; png"
+        depth.data = depth_data.tobytes()
         intrinsic = sample["intrinsic"][0]
         height, width = sample["imgs"][0].shape[:2]
         calibration = String()
@@ -225,47 +243,81 @@ def run_replay(dataset_path: Path, port: int) -> None:
         calibration_pub.publish(calibration)
         extrinsics_pub.publish(extrinsics)
 
+        waist_feedback = [0.1, 0.2, 0.3]
+        waist_start = len(CONTROL_JOINT_NAMES) - len(waist_feedback)
+        joint_commands = received["joint"]
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and len(received["joint"]) < 80:
+        while time.monotonic() < deadline and client.fault is None:
+            if (
+                len(joint_commands) >= 81
+                and received["right"]
+                and received["left"]
+            ):
+                break
             now = observer.get_clock().now().to_msg()
-            color = CompressedImage()
-            color.header.stamp = now
-            color.format = "jpeg"
-            color.data = color_data.tobytes()
-            depth = CompressedImage()
-            depth.header.stamp = now
-            depth.format = "16UC1; png"
-            depth.data = depth_data.tobytes()
             state = JointState()
             state.header.stamp = now
             state.name = list(CONTROL_JOINT_NAMES)
-            arms = np.concatenate(
-                (sample["joint_state"][0, :7], sample["joint_state"][0, 8:15])
-            )
-            state.position = [*arms.tolist(), 0.1, 0.2, 0.3]
-            color_pub.publish(color)
-            depth_pub.publish(depth)
+            state.position = list(DEFAULT_JOINT_POSITIONS)
+            # Start at home so the legacy reset completes with its first
+            # command. Give inference a distinct measured waist to hold.
+            if joint_commands:
+                state.position = [
+                    *DEFAULT_JOINT_POSITIONS[:waist_start],
+                    *waist_feedback,
+                ]
+                color.header.stamp = now
+                depth.header.stamp = now
+                color_pub.publish(color)
+                depth_pub.publish(depth)
             joints_pub.publish(state)
             time.sleep(1 / 30)
 
-        if len(received["joint"]) < 50:
+        if client.fault is not None:
+            raise AssertionError(f"client fault during replay: {client.fault}")
+        action_commands = joint_commands[1:]  # Skip the startup reset.
+        if len(action_commands) < 50:
             raise AssertionError(
-                f"expected >=50 arm commands, got {len(received['joint'])}"
+                "expected >=50 joint commands after reset, "
+                f"got {len(action_commands)}"
             )
-        command = received["joint"][-1][1]
-        if tuple(command.name) != CONTROL_JOINT_NAMES or not np.allclose(
-            command.position[-3:], [0.1, 0.2, 0.3]
+        expected_names = (*CONTROL_JOINT_NAMES, "R_ban", "L_ban")
+        for _, command in action_commands:
+            if tuple(command.name) != expected_names or len(
+                command.position
+            ) != len(expected_names):
+                raise AssertionError(
+                    "unexpected joint command order or length: "
+                    f"{list(command.name)}, "
+                    f"{len(command.position)} positions"
+                )
+            actual_waist = command.position[
+                waist_start : len(CONTROL_JOINT_NAMES)
+            ]
+            if not np.allclose(actual_waist, waist_feedback):
+                raise AssertionError(
+                    f"waist hold expected {waist_feedback}, "
+                    f"got {list(actual_waist)}"
+                )
+        for side, names, gripper, closed in (
+            ("right", RIGHT_HAND_JOINT_NAMES, "R_ban", 1.0),
+            ("left", LEFT_HAND_JOINT_NAMES, "L_ban", 0.0),
         ):
-            raise AssertionError("17-axis command order or waist hold failed")
-        if tuple(received["right"][-1].name) != RIGHT_HAND_JOINT_NAMES:
-            raise AssertionError(
-                "right hand command is not the complete 10-axis map"
-            )
-        if tuple(received["left"][-1].name) != LEFT_HAND_JOINT_NAMES:
-            raise AssertionError(
-                "left hand command is not the complete 10-axis map"
-            )
-        times = np.asarray([item[0] for item in received["joint"][-50:]])
+            if not received[side]:
+                raise AssertionError(f"no {side} hand commands received")
+            hand = received[side][-1]
+            if (
+                tuple(hand.name) != (*names, gripper)
+                or len(hand.position) != len(names) + 1
+            ):
+                raise AssertionError(
+                    f"{side} hand command must contain 10 joints and {gripper}"
+                )
+            if hand.position[-1] != closed:
+                raise AssertionError(
+                    f"{gripper} expected {closed}, got {hand.position[-1]}"
+                )
+        times = np.asarray([item[0] for item in action_commands[-50:]])
         measured_hz = 49 / (times[-1] - times[0])
         if not 85 <= measured_hz <= 115:
             raise AssertionError(
@@ -275,9 +327,14 @@ def run_replay(dataset_path: Path, port: int) -> None:
         bad_state = JointState()
         bad_state.header.stamp = observer.get_clock().now().to_msg()
         bad_state.name = list(CONTROL_JOINT_NAMES)
-        bad_state.position = [math.nan] * 17
+        bad_state.position = [math.nan] * len(CONTROL_JOINT_NAMES)
         joints_pub.publish(bad_state)
         time.sleep(0.2)
+        if client.fault != "joint feedback must be finite with shape [17]":
+            raise AssertionError(
+                "invalid feedback did not latch the expected fault: "
+                f"{client.fault}"
+            )
         count_after_fault = len(received["joint"])
         time.sleep(0.2)
         if len(received["joint"]) != count_after_fault:
@@ -308,11 +365,14 @@ def run_replay(dataset_path: Path, port: int) -> None:
 
 
 def main() -> None:
+    """Run the replay command-line tool."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--dataset-path", type=Path, default=DEFAULT_DATASET_PATH
     )
-    parser.add_argument("--port", type=int, default=28765)
+    parser.add_argument(
+        "--port", type=int, default=28765, help="local fake server port"
+    )
     args = parser.parse_args()
     run_replay(args.dataset_path, args.port)
 

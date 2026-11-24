@@ -292,8 +292,10 @@ python projects/holobrain/scripts/replay_hc_tj_async.py \
   --dataset-path projects/holobrain/data/arrow_dataset/hc_tj_260818_fix
 ```
 
-回放只使用 `/holobrain_hc_tj_replay/*`，绝不连接真机控制话题。它验证 100 Hz
-双臂命令、腰部反馈保持、左右完整 10 关节 OmniHand 映射和故障停发。
+回放只使用 `/holobrain_hc_tj_replay/*`，并在本机 28765 端口启动模拟推理服务。
+它验证 100 Hz 的双臂命令、腰部反馈保持、主命令末尾的 `R_ban` 与 `L_ban`、
+每侧 OmniHand 的 10 个关节及二值夹爪字段，以及故障停发。使用导出模型进行
+离线推理验证时，运行下文的 `eval_hc_tj_async.py`。
 
 ## 逐级启用
 
