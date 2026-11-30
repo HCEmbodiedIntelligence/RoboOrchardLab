@@ -15,6 +15,7 @@
 # permissions and limitations under the License.
 
 import os
+from math import gcd
 from typing import Optional
 
 import torch
@@ -26,6 +27,7 @@ from transformers import (
     Qwen2_5_VLForConditionalGeneration,
 )
 
+from robo_orchard_lab.models.holobrain.layers import CrossAttention
 from robo_orchard_lab.models.mixin import (
     ClassType_co,
     ModelMixin,
@@ -536,11 +538,14 @@ class HoloBrain_Qwen2_5_VLConfig(TorchModuleCfg[HoloBrain_Qwen2_5_VL]):  # noqa:
 class HoloBrain_Qwen2_5_VL_HC_TaskProgress(ModelMixin):  # noqa: N801
     """Predict actions and task progress from a multimodal prompt.
 
-    A learned trailing query reads the prompt without affecting action tokens.
+    A learned query attends to spatially enhanced image features in two
+    cross-attention layers. The progress branch remains trainable when the
+    VLM is frozen.
+
     ``loss`` accepts optional ``task_progress`` targets in [0, 1], shaped
     (B,) or (B, 1). An optional boolean ``task_progress_mask`` of either
-    shape limits progress supervision to valid samples. ``predict`` adds a scalar ``task_progress`` per sample.
-    The query and progress MLP remain trainable when the VLM is frozen.
+    shape limits progress supervision to valid samples. ``predict`` adds a
+    scalar ``task_progress`` per sample.
     Without targets, the progress loss is zero but remains connected for DDP.
     """
 
@@ -598,15 +603,17 @@ class HoloBrain_Qwen2_5_VL_HC_TaskProgress(ModelMixin):  # noqa: N801
             vlm_pretrain, use_fast=True
         )
         self.vlm_processor.tokenizer.padding_side = "left"
-        hidden_size = self._vlm_language_model.config.hidden_size
-        self.vlm_overall_query = nn.Parameter(
-            torch.empty(1, 1, hidden_size, dtype=torch.bfloat16)
+        embed_dims = self.decoder.embed_dims
+        self.progress_query = nn.Parameter(torch.empty(1, 1, embed_dims))
+        nn.init.normal_(self.progress_query, std=0.02)
+        num_heads = gcd(embed_dims, 8)
+        self.progress_cross_attn = nn.ModuleList(
+            CrossAttention(embed_dims, num_heads) for _ in range(2)
         )
-        nn.init.normal_(self.vlm_overall_query, std=0.02)
         self.progress_head = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size, dtype=torch.bfloat16),
+            nn.Linear(embed_dims, embed_dims//2),
             nn.GELU(),
-            nn.Linear(hidden_size, 1, dtype=torch.bfloat16),
+            nn.Linear(embed_dims//2, 1),
         )
         self.feat_mapping = torch.nn.ModuleList(
             [
@@ -905,132 +912,27 @@ class HoloBrain_Qwen2_5_VL_HC_TaskProgress(ModelMixin):  # noqa: N801
             inputs=inputs,
             depth_prob=depth_prob,
         )
-        model_outs["task_progress"] = vlm_outputs["task_progress"]
+        # Flatten every camera and spatial location into attention tokens.
+        image_tokens = torch.cat(
+            [feat.movedim(2, -1).flatten(1, -2) for feat in feature_maps],
+            dim=1,
+        ).to(dtype=self.progress_query.dtype)
+        query = self.progress_query.expand(image_tokens.shape[0], -1, -1)
+        for layer in self.progress_cross_attn:
+            query = layer(query, image_tokens)
+        model_outs["task_progress"] = (
+            self.progress_head(query[:, 0]).float().sigmoid().squeeze(-1)
+        )
         if self.training:
             return model_outs, feature_maps, text_dict, loss_depth
         return model_outs, feature_maps, text_dict
 
-    def _forward_vlm(
-        self,
-        input_ids=None,
-        attention_mask=None,
-        pixel_values=None,
-        image_grid_thw=None,
-        mm_token_type_ids=None,
-    ):
-        """将 input_ids 转成文本 embedding, 并调用 VLM 前向.
-
-        1. 将 input_ids 转成文本 embedding;
-        2. 用视觉编码器提取 image_embeds;
-        3. 将 prompt 中 image_token 对应位置替换为图像特征;
-        4. 计算多模态 RoPE 的 position_ids;
-        5. 追加可学习进度 query, 扩展 mask 和位置, 调用语言模型;
-        6. query 经两层 MLP 和 sigmoid 输出 task_progress (B,),
-           所有层 hidden_states 均移除 query, 保持 action 特征长度不变.
-        """
-        inputs_embeds = self._vlm_language_model.embed_tokens(input_ids)
-        if pixel_values is not None:
-            pixel_values = pixel_values.type(self._vlm_visual.dtype)
-            image_embeds = self._vlm_visual(
-                pixel_values, grid_thw=image_grid_thw
-            )
-            if hasattr(image_embeds, "pooler_output"):
-                image_embeds = image_embeds.pooler_output
-            n_image_tokens = (
-                (input_ids == self.vlm.config.image_token_id).sum().item()
-            )
-            n_image_features = image_embeds.shape[0]
-            if n_image_tokens != n_image_features:
-                raise ValueError(
-                    "Image features and image tokens do not match: "
-                    f"tokens: {n_image_tokens}, features {n_image_features}"
-                )
-
-            mask = input_ids == self.vlm.config.image_token_id
-            mask_unsqueezed = mask.unsqueeze(-1)
-            mask_expanded = mask_unsqueezed.expand_as(inputs_embeds)
-            image_mask = mask_expanded.to(inputs_embeds.device)
-
-            image_embeds = image_embeds.to(
-                inputs_embeds.device, inputs_embeds.dtype
-            )
-            inputs_embeds = inputs_embeds.masked_scatter(
-                image_mask, image_embeds
-            )
-
-        if attention_mask is not None:
-            attention_mask = attention_mask.to(inputs_embeds.device)
-
-        if not hasattr(self.vlm, "language_model"):
-            # transformers > 4.57.1
-            if mm_token_type_ids is None:
-                mm_token_type_ids = torch.zeros_like(input_ids)
-                mm_token_type_ids[
-                    input_ids == self.vlm.config.image_token_id
-                ] = 1
-            position_ids, _rope_deltas = self.vlm.model.get_rope_index(
-                input_ids,
-                mm_token_type_ids=mm_token_type_ids,
-                image_grid_thw=image_grid_thw,
-                attention_mask=attention_mask,
-            )
-        else:
-            position_ids, _rope_deltas = self.vlm.model.get_rope_index(
-                input_ids,
-                image_grid_thw=image_grid_thw,
-                attention_mask=attention_mask,
-            )
-
-        # The trailing query can read all valid prompt tokens under
-        # Qwen's
-        # causal attention; none of the prompt tokens can read the
-        # query.
-        query = self.vlm_overall_query.to(inputs_embeds).expand(
-            inputs_embeds.shape[0], -1, -1
-        )
-        inputs_embeds = torch.cat((inputs_embeds, query), dim=1)
-        if attention_mask is not None:
-            valid_positions = position_ids.masked_fill(
-                ~attention_mask.bool().unsqueeze(0), -1
-            )
-            attention_mask = torch.cat(
-                (attention_mask, attention_mask.new_ones((query.shape[0], 1))),
-                dim=1,
-            )
-        else:
-            valid_positions = position_ids
-        query_position = valid_positions.amax(dim=(0, 2)) + 1
-        query_position = query_position[None, :, None].expand(
-            position_ids.shape[0], -1, -1
-        )
-        position_ids = torch.cat((position_ids, query_position), dim=-1)
-
-        outputs = self._vlm_language_model(
-            input_ids=None,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            inputs_embeds=inputs_embeds,
-            output_attentions=False,
-            output_hidden_states=True,
-            return_dict=True,
-            use_cache=False,
-        )
-        outputs["task_progress"] = self.progress_head(
-            outputs.last_hidden_state[:, -1].to(
-                self.progress_head[0].weight.dtype
-            )
-        ).float().sigmoid().squeeze(-1)
-        outputs.last_hidden_state = outputs.last_hidden_state[:, :-1]
-        outputs.hidden_states = tuple(
-            state[:, :-1] for state in outputs.hidden_states
-        )
-        return outputs
+    _forward_vlm = HoloBrain_Qwen2_5_VL._forward_vlm
 
     def _generate_vlm(self, inputs):
-        """Generate CoT, then encode its represented tokens with the query.
+        """Generate CoT and re-encode the represented tokens.
 
-        The second pass allows progress gradients during training and adds
-        one VLM forward compared with generation alone.
+        Re-encoding preserves gradients through the VLM when it is trainable.
         """
         with torch.no_grad():
             generated = self.vlm.generate(

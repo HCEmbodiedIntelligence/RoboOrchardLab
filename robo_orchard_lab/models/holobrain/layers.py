@@ -22,6 +22,19 @@ from torch.nn.init import constant_, xavier_uniform_
 
 from robo_orchard_lab.utils.build import build
 
+__all__ = [
+    "AdaRMSNorm",
+    "CrossAttention",
+    "JointGraphAttention",
+    "RotaryAttention",
+    "RotaryEmbedding",
+    "ScalarEmbedder",
+    "TemporalJointGraphAttention",
+    "UpsampleHead",
+    "linear_act_ln",
+    "rotate_half",
+]
+
 
 def linear_act_ln(
     embed_dims,
@@ -125,6 +138,39 @@ class RotaryEmbedding(nn.Module):
             sin = sin.unsqueeze(1)  # b 1 n c
         x = (x * cos) + (rotate_half(x) * sin)
         return x
+
+
+class CrossAttention(nn.Module):
+    """Fuse query tokens with context using residual multi-head attention.
+
+    Args:
+        embed_dims (int): Channel dimension of query and context tokens.
+        num_heads (int): Number of attention heads. Must divide embed_dims.
+    """
+
+    def __init__(self, embed_dims: int, num_heads: int):
+        super().__init__()
+        self.query_norm = nn.LayerNorm(embed_dims)
+        self.attention = nn.MultiheadAttention(
+            embed_dims, num_heads, batch_first=True
+        )
+
+    def forward(
+        self, query: torch.Tensor, context: torch.Tensor
+    ) -> torch.Tensor:
+        """Update each query using context tokens as keys and values.
+
+        Args:
+            query (torch.Tensor): Query tokens shaped (B, Q, D).
+            context (torch.Tensor): Context tokens shaped (B, N, D).
+
+        Returns:
+            torch.Tensor: Updated query tokens shaped (B, Q, D).
+        """
+        update, _ = self.attention(
+            self.query_norm(query), context, context, need_weights=False
+        )
+        return query + update
 
 
 class RotaryAttention(nn.Module):
