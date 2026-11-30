@@ -3,7 +3,7 @@
 HoloBrain 推理机直接加入机器人 ROS 2 DDS 域，不再经过机器人侧 HTTP Gateway：
 
 ```text
-HC_X1 /observation/* ──DDS 192.168.2.x──> HoloBrain 推理客户端
+HC_X1 /observation/* ──DDS 有线专网──> HoloBrain 推理客户端
 HC Dashboard /status/control/ownership ──DDS──> HoloBrain 推理客户端
 HoloBrain /hc_teleop/joint_cmd* ──DDS──> HC 中间件安全仲裁 ──> /action/*
 ```
@@ -14,11 +14,17 @@ HoloBrain /hc_teleop/joint_cmd* ──DDS──> HC 中间件安全仲裁 ──
 
 ## 网络与 DDS
 
-- 机器人推理专网：`192.168.2.33`
-- 推理机：`192.168.2.100`
+- 机器人推理有线 IP（单参数配置 `HC_TJ_ROBOT_IP`）：当前示例 `192.168.8.7`
+- 推理机有线 IP：按去往机器人的路由自动推导（当前示例 `192.168.8.8`，若误走 Wi-Fi 会自动拦截）
 - `ROS_DOMAIN_ID=13`
-- 机器人配置：`/home/niic/shm_profile.xml`
-- 推理机配置：`~/fastdds_inference_profile.xml`
+- 机器人配置：`/home/niic/shm_profile.xml`（可通过 `~/HC_X1/scripts/set_robot_network.sh` 单参数更新）
+- 推理机一键切换机器人 IP：
+  ```bash
+  ./projects/holobrain/scripts/set_hc_tj_robot_ip.sh 192.168.8.7
+  ```
+  该命令同步更新 `~/.config/holobrain/network.env`、`~/fastdds_inference_profile.xml`、
+  `/etc/systemd/timesyncd.conf.d/robot-ntp.conf` 和 `~/.ssh/config`（别名 `hc-robot`）。
+  启动 `start_hc_tj_ros_local.sh` 时会自动按 `HC_TJ_ROBOT_IP` 生成运行时 FastDDS 配置。
 
 机器人侧 DDS 配置在进程启动时读取；修改后必须重新启动 HC_X1 与 HC 中间件。
 
@@ -79,7 +85,8 @@ legacy 客户端通过 `/hc_teleop/joint_cmd_finger_right` 和对应的左手话
 
 - 推理机：安装 `projects/holobrain/scripts/99-ros2-udp.conf` 到 `/etc/sysctl.d/` 并执行
   `sudo sysctl --system`。
-- `fastdds_inference_profile.xml` 已为 UDP 传输配置 16 MB 收发缓冲，`interfaceWhiteList`
-  需写推理机的有线地址（当前 `192.168.2.100`）。
+- `start_hc_tj_ros_local.sh` 启动时自动为 UDP 传输生成 16 MB 收发缓冲的 FastDDS 配置，
+  `interfaceWhiteList` 自动填写本机有线地址（当前示例 `192.168.8.8`），`initialPeersList`
+  填写 `HC_TJ_ROBOT_IP`（当前示例 `192.168.8.7`）。
 - 机器人侧 `/home/niic/shm_profile.xml` 必须包含
   `<useBuiltinTransports>false</useBuiltinTransports>` 与同样的 16 MB 缓冲。

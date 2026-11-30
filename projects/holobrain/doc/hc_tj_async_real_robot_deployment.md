@@ -81,7 +81,7 @@ DAgger 客户端与网关默认均使用 0.3 rad 的首点偏差上限。首点�
 
 首次运行时，机器人脚本会自动生成 Bearer token 并以 `600` 权限保存到
 `~/.config/holobrain/hc_tj_gateway_token`。GPU 主机脚本缺少本地 token 时，会通过
-SSH 自动从 `niic@192.168.2.33` 获取，不需要手动生成、复制或粘贴。自定义机器人
+SSH 自动从 `niic@192.168.8.7` 获取，不需要手动生成、复制或粘贴。自定义机器人
 SSH 地址时设置 `HC_TJ_ROBOT_SSH`。
 
 机器人侧只需运行一个脚本；它会先完成 sudo 检查，同时启动 HC_X1 和 HTTP

@@ -4,13 +4,20 @@ ROS feedback and control ownership timestamps require a common clock. Keep the
 robot's wired NTP server as the reference; do not mix independent time servers.
 Only one time synchronization service should adjust the inference computer.
 
-For systemd-timesyncd, install a local drop-in under
-`/etc/systemd/timesyncd.conf.d/robot-ntp.conf`:
+For systemd-timesyncd, run the single-parameter network helper (which writes
+`~/.config/holobrain/network.env`, updates `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`,
+and restarts `systemd-timesyncd`):
+
+```sh
+./projects/holobrain/scripts/set_hc_tj_robot_ip.sh 192.168.8.7
+```
+
+Equivalent manual drop-in under `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`:
 
 ```ini
 [Time]
 NTP=
-NTP=192.168.2.33
+NTP=192.168.8.7
 FallbackNTP=
 PollIntervalMinSec=16
 PollIntervalMaxSec=32
@@ -33,7 +40,7 @@ IPv4 address. The check neither adjusts time nor enables robot output.
 Manual check:
 
 ```sh
-python projects/holobrain/scripts/hc_tj_clock_check.py --server 192.168.2.33
+python projects/holobrain/scripts/hc_tj_clock_check.py --server 192.168.8.7
 timedatectl timesync-status
 ```
 
