@@ -198,7 +198,8 @@ class HcTjRODataset(TorchDataset):
             ``actions`` columns. Defaults to the 16-axis arm-and-gripper
             layout.
         pred_interval_dict: Exclusive episode-progress bounds mapped to
-            future strides. A dictionary selects ProcessEpisodeChunkSampler.
+            future strides. ProcessEpisodeChunkSampler samples each bound's
+            node when reached and then advances with the next stride.
             The default None uses EpisodeChunkSampler with stride 1.
     """
 
