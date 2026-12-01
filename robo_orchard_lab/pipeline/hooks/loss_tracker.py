@@ -44,12 +44,35 @@ logger = logging.getLogger(__name__)
 
 
 class LossTracker(PipelineHooks):
-    """Collect micro-step losses and log them on committed optimizer steps.
+    """Aggregate model-output losses across completed accumulation windows.
 
-    The hook reads loss tensors from model outputs at ``on_step`` after-hooks.
-    It does not treat every micro step as a logged training step; logging and
-    reset happen from ``on_optimizer_step`` after-hooks once the trainer knows
-    whether the optimizer boundary committed.
+    The hook reads only ``PipelineHookArgs.model_outputs`` at ``on_step``
+    after-hooks. For outputs implementing ``ModelOutputHasLossKeys``, the
+    declared ``loss_keys()`` select tracked entries; otherwise keys containing
+    ``"loss"`` are selected. The separate backward loss returned as the second
+    value of ``SimpleStepProcessor.forward`` is not part of this contract and
+    is never inspected by this hook.
+
+    Selected losses are accumulated as detached local sum/count tensors. One
+    packed distributed reduction runs only when a completed accumulation window
+    reaches the logging boundary. Logging and reset happen from
+    ``on_optimizer_step`` after-hooks once the trainer knows whether the
+    optimizer boundary committed.
+
+    Aggregation state is not included in the trainer checkpoint. If a
+    checkpoint interrupts a logging window, the resumed window contains only
+    the values observed after recovery. Its configured logging boundary and
+    metric names do not change.
+
+    Each logging window establishes its complete loss-key set on the first
+    update. Every later update in that window must provide exactly the same
+    set; key presence is not synchronized across ranks, so callers must keep
+    the set identical on every rank. The former two-argument ``update`` call
+    shape remains accepted for source compatibility, but the accelerator is
+    ignored and the retired mutable cache fields are not part of the
+    supported contract. A custom ``update`` override must delegate to
+    ``super().update`` to contribute to this canonical aggregation; the
+    tracker does not reconstruct arbitrary override-owned state.
     """
 
     cfg: LossTrackerConfig
@@ -80,8 +103,26 @@ class LossTracker(PipelineHooks):
     ) -> None:
         """Track and update the loss values.
 
-        This method tracks detached loss values reduced across distributed
-        processes.
+        ``accelerator`` is accepted only for compatibility with the former
+        ``update(accelerator, model_outputs)`` public API. It is ignored:
+        distributed reduction belongs to the completed-window hook,
+        after all local micro-step losses have been accumulated.
+
+        Args:
+            accelerator: Retired compatibility argument. When
+                ``model_outputs`` is omitted, the sole positional argument is
+                interpreted as the canonical model output instead.
+            model_outputs (ModelOutput): Model outputs containing scalar loss
+                entries or entries that can be reduced to a scalar mean. This
+                value does not include the processor's separate backward-loss
+                return value. Non-0-D tensors are reduced with ``mean()``.
+                Every update in one logging window must expose the same
+                complete loss-key set.
+
+        Raises:
+            TypeError: If no model outputs are provided.
+            ValueError: If a logging window changes its loss-key set or
+                publishes duplicate loss keys.
         """
 
         # find loss keys
@@ -133,12 +174,11 @@ class LossTracker(PipelineHooks):
             self.update(args.accelerator, args.model_outputs)
 
     def _on_optimizer_step_end(self, args: PipelineHookArgs) -> None:
-        """Log and reset losses after a committed optimizer step."""
+        """Log and reset losses after a completed accumulation window."""
         if args.exception is not None:
             return
 
-        if not args.is_optimizer_step_committed:
-            self.reset_cached_loss()
+        if not args.is_optimizer_step_boundary:
             return
 
         if args.global_step_id % self.cfg.step_log_freq == 0:
@@ -172,12 +212,12 @@ class LossTracker(PipelineHooks):
 
 
 class LossTrackerConfig(PipelineHooksConfig[LossTracker]):
-    """Configuration for committed optimizer-step loss logging."""
+    """Configuration for completed-window model-output loss logging."""
 
     class_type: ClassType[LossTracker] = LossTracker
 
     step_log_freq: int = Field(ge=1, default=5)
-    """The frequency in committed optimizer steps to log the loss."""
+    """The frequency in completed accumulation windows to log the loss."""
 
     log_total_loss: bool = False
     """If True, log the total loss as well."""
@@ -185,7 +225,9 @@ class LossTrackerConfig(PipelineHooksConfig[LossTracker]):
     moving_average: bool = True
     """If True, compute moving average of the loss.
 
-    The moving average window size is the same as `step_log_freq`.
+    If True, accumulate a sum/count across all updates in the window. If
+    False, retain only the latest value for each key with a count of one. The
+    window size is controlled by ``step_log_freq`` completed windows.
     """
 
 

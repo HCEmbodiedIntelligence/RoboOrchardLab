@@ -14,6 +14,8 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
+"""Accelerate DataLoader preparation and configuration tests."""
+
 import warnings
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -54,6 +56,7 @@ class TestPrepareDataLoader:
         iterable_dataloader: DataLoader,
     ):
         accelerator = MagicMock()
+        accelerator.process_index = 0
         accelerator.num_processes = 2
         accelerator.dataloader_config = DataLoaderConfiguration(
             dispatch_batches=False,
@@ -109,6 +112,7 @@ class TestPrepareDataLoader:
         iterable_dataloader: DataLoader,
     ):
         accelerator = MagicMock()
+        accelerator.process_index = 0
         accelerator.num_processes = 1
         accelerator.dataloader_config = DataLoaderConfiguration(
             dispatch_batches=True,
@@ -138,11 +142,14 @@ class TestPrepareDataLoader:
         monkeypatch: pytest.MonkeyPatch,
     ):
         class FakeIterableDatasetShard:
-            pass
+            dataset = ()
 
         class FakeDataLoaderShard:
             def __init__(self, dataset: object):
                 self.base_dataloader = SimpleNamespace(dataset=dataset)
+                self.dataset = dataset
+                self.sampler = None
+                self.batch_sampler = None
 
         monkeypatch.setattr(
             accelerate_utils,
@@ -160,6 +167,7 @@ class TestPrepareDataLoader:
         dataset.shard_kwargs.shard_strategy = "pad_last"
 
         accelerator = MagicMock()
+        accelerator.process_index = 0
         accelerator.num_processes = 2
         accelerator.dataloader_config = DataLoaderConfiguration(
             dispatch_batches=False,
@@ -188,7 +196,9 @@ class TestPrepareDataLoader:
         monkeypatch: pytest.MonkeyPatch,
     ):
         class FakeDataLoaderDispatcher:
-            pass
+            dataset = ()
+            sampler = None
+            batch_sampler = None
 
         monkeypatch.setattr(
             accelerate_utils,
@@ -201,6 +211,7 @@ class TestPrepareDataLoader:
         dataset.shard_kwargs.shard_strategy = "pad_last"
 
         accelerator = MagicMock()
+        accelerator.process_index = 0
         accelerator.num_processes = 2
         accelerator.dataloader_config = DataLoaderConfiguration(
             dispatch_batches=False,

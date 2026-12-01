@@ -115,15 +115,18 @@ def test_loss_tracker_logs_on_committed_optimizer_step(mocker):
     )
 
 
-def test_loss_tracker_discards_uncommitted_optimizer_window():
-    """Skipped optimizer boundaries should discard pending loss values."""
+def test_loss_tracker_logs_skipped_optimizer_window():
+    """An AMP skip remains a completed window for loss logging."""
 
     tracker = LossTrackerConfig(step_log_freq=1)()
     accelerator = MagicMock()
-    accelerator.reduce.return_value = torch.tensor(2.0)
+    accelerator.is_main_process = True
+    accelerator.reduce.return_value = torch.tensor([[4.0, 1.0]])
     args = PipelineHookArgs(
         accelerator=accelerator,
         model_outputs={"loss": torch.tensor(4.0, requires_grad=True)},
+        global_step_id=1,
+        is_optimizer_step_committed=False,
     )
 
     with tracker.begin("on_step", args):
@@ -133,4 +136,129 @@ def test_loss_tracker_discards_uncommitted_optimizer_window():
     with tracker.begin("on_optimizer_step", args):
         pass
 
-    assert tracker.cached_loss == {}
+    accelerator.reduce.assert_called_once()
+    assert tracker._cached_loss_sums == {}
+    assert tracker._cached_loss_counts == {}
+
+
+def test_loss_tracker_discards_window_when_reduction_fails():
+    """A failed logging collective must not leave stale local state."""
+
+    tracker = LossTrackerConfig(step_log_freq=1)()
+    accelerator = MagicMock()
+    accelerator.reduce.side_effect = RuntimeError("collective failed")
+    tracker.update({"loss": torch.tensor(4.0)})
+
+    args = PipelineHookArgs(
+        accelerator=accelerator,
+        global_step_id=1,
+        is_optimizer_step_committed=True,
+    )
+    with pytest.raises(RuntimeError, match="collective failed"):
+        tracker._on_optimizer_step_end(args)
+
+    assert tracker._cached_loss_sums == {}
+    assert tracker._cached_loss_counts == {}
+    assert tracker._expected_loss_keys is None
+
+
+def test_loss_tracker_packs_multiple_losses_into_one_reduction():
+    """All loss sum/count pairs should share one logging collective."""
+
+    tracker = LossTrackerConfig(step_log_freq=1)()
+    accelerator = MagicMock()
+    accelerator.is_main_process = True
+    accelerator.reduce.return_value = torch.tensor([[6.0, 2.0], [12.0, 2.0]])
+    args = PipelineHookArgs(
+        accelerator=accelerator,
+        model_outputs={
+            "loss": torch.tensor(4.0, requires_grad=True),
+            "aux_loss": torch.tensor(2.0, requires_grad=True),
+        },
+        global_step_id=1,
+        step_id=1,
+        max_step=1,
+        max_epoch=1,
+    )
+
+    with tracker.begin("on_step", args):
+        pass
+    with tracker.begin(
+        "on_optimizer_step",
+        args.copy_with_updates(is_optimizer_step_committed=True),
+    ):
+        pass
+
+    accelerator.reduce.assert_called_once()
+    assert torch.equal(
+        accelerator.reduce.call_args.args[0],
+        torch.tensor([[2.0, 1.0], [4.0, 1.0]]),
+    )
+    accelerator.log.assert_any_call({"Loss/aux_loss": 3.0}, step=1)
+    accelerator.log.assert_any_call({"Loss/loss": 6.0}, step=1)
+
+
+def test_loss_tracker_reduces_accumulation_window_once():
+    """Multiple micro steps should produce one sum/count reduction."""
+
+    tracker = LossTrackerConfig(step_log_freq=1)()
+    accelerator = MagicMock()
+    accelerator.is_main_process = False
+    accelerator.reduce.return_value = torch.tensor([[10.0, 4.0]])
+    args = PipelineHookArgs(accelerator=accelerator)
+
+    for loss in [1.0, 2.0, 3.0, 4.0]:
+        with tracker.begin(
+            "on_step",
+            args.copy_with_updates(model_outputs={"loss": torch.tensor(loss)}),
+        ):
+            pass
+
+    with tracker.begin(
+        "on_optimizer_step",
+        args.copy_with_updates(
+            global_step_id=1,
+            is_optimizer_step_committed=True,
+        ),
+    ):
+        pass
+
+    accelerator.reduce.assert_called_once()
+    assert torch.equal(
+        accelerator.reduce.call_args.args[0],
+        torch.tensor([[10.0, 4.0]]),
+    )
+    accelerator.log.assert_not_called()
+
+
+def test_loss_tracker_without_moving_average_keeps_latest_loss():
+    """Disabling moving average should retain only the latest local value."""
+
+    tracker = LossTrackerConfig(step_log_freq=2, moving_average=False)()
+    accelerator = MagicMock()
+    accelerator.is_main_process = True
+    accelerator.reduce.return_value = torch.tensor([[8.0, 1.0]])
+
+    for global_step_id, loss in [(1, 4.0), (2, 8.0)]:
+        args = PipelineHookArgs(
+            accelerator=accelerator,
+            model_outputs={"loss": torch.tensor(loss)},
+            global_step_id=global_step_id,
+            step_id=global_step_id,
+            max_step=2,
+            max_epoch=1,
+        )
+        with tracker.begin("on_step", args):
+            pass
+        with tracker.begin(
+            "on_optimizer_step",
+            args.copy_with_updates(is_optimizer_step_committed=True),
+        ):
+            pass
+
+    accelerator.reduce.assert_called_once()
+    assert torch.equal(
+        accelerator.reduce.call_args.args[0],
+        torch.tensor([[8.0, 1.0]]),
+    )
+    accelerator.log.assert_any_call({"Loss/loss": 8.0}, step=2)

@@ -20,19 +20,22 @@ import gc
 import json
 import multiprocessing as mp
 import os
+import pickle
 import subprocess
 import sys
 import time
 import weakref
 from collections import Counter
-from itertools import combinations, product
+from dataclasses import replace
+from itertools import chain, islice
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import ClassVar
 
 import numpy as np
 import pytest
 import torch
+from accelerate.data_loader import prepare_data_loader
 from pydantic import PrivateAttr
 from robo_orchard_core.utils.config import ClassType
 from torch.utils.data import Dataset
@@ -52,6 +55,11 @@ from robo_orchard_lab.dataset.robot.dataset_ex import (
     ShardConfig,
     ShuffleConfig,
     _OffloadCursor,
+)
+from robo_orchard_lab.dataset.robot.sampling_strategy import (
+    DefaultMixtureSamplingStrategy,
+    DefaultMixtureSamplingStrategyConfig,
+    MixtureSamplingView,
 )
 from robo_orchard_lab.dataset.sampler import IndiceTable
 
@@ -177,6 +185,70 @@ class TrackedGroup(DatasetItemGroup):
             yield TrackedItem(
                 rows=self.rows, source=source, root=self.root, split=split
             )
+
+
+class TrackedMembers(DatasetItemGroup):
+    members: list[TrackedItem]
+
+    def iter_dataset_items(self):
+        yield from self.members
+
+
+class SamplingProbe(np.random.Generator):
+    """Supply fixed residency uniforms and observe choice probabilities."""
+
+    def __init__(self, priorities):
+        super().__init__(np.random.PCG64(0))
+        self.priorities = priorities
+        self.random_sizes = []
+        self.draws = []
+
+    def random(self, size=None):
+        self.random_sizes.append(size)
+        assert size == len(self.priorities)
+        return np.asarray(self.priorities, dtype=np.float64)
+
+    def choice(self, size, *, p):
+        assert len(p) == size
+        self.draws.append(p.copy())
+        return 0
+
+
+def make_sampling_view(
+    *,
+    targets,
+    logical_indices,
+    pending_ids=(),
+    active_ids=(),
+    remaining_targets=None,
+    residence_rows=None,
+    segment_remaining=None,
+    batch_size=1,
+    initial_residency_slots=0,
+):
+    """Build the count-only read-only boundary used by policy unit tests."""
+    return MixtureSamplingView(
+        targets=tuple(targets),
+        logical_indices=tuple(logical_indices),
+        pending_ids=tuple(pending_ids),
+        active_ids=tuple(active_ids),
+        remaining_targets=MappingProxyType(
+            dict(enumerate(targets))
+            if remaining_targets is None
+            else remaining_targets
+        ),
+        residence_rows=MappingProxyType(
+            dict(enumerate(targets))
+            if residence_rows is None
+            else residence_rows
+        ),
+        segment_remaining=MappingProxyType(segment_remaining or {}),
+        batch_size=batch_size,
+        initial_residency_slots=initial_residency_slots,
+        logical_names=tuple(
+            str(idx) for idx in range(max(logical_indices, default=-1) + 1)
+        ),
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -349,8 +421,8 @@ class TestIterationSources:
     ):
         from robo_orchard_lab.dataset.robot import dataset_ex
 
-        # Two admission draws, then service each resident once.
-        choices = iter([0, 0, 0, 1])
+        # Admit both sources, then advance each once before arming failures.
+        choices = iter([0, 1])
         prefetchers = []
         original_prefetch = dataset_ex.create_prefetch_iterator
 
@@ -373,7 +445,9 @@ class TestIterationSources:
             offload_dir=str(tmp_path),
         )
         monkeypatch.setattr(
-            dataset, "_sample_dataset_index", lambda _: next(choices, 0)
+            DefaultMixtureSamplingStrategy,
+            "choose_active",
+            lambda self, view: next(choices, view.active_ids[0]),
         )
         iterator = iter(dataset)
         try:
@@ -581,11 +655,15 @@ class TestOffloadPlans:
             assert list(plan) == reference_reader.reads
             actual = []
             for start in range(0, len(plan), 8):
-                part = list(
-                    iterable._iter_prepared_indices(
-                        plan.take(slice(start, start + 8)), reservoir
-                    )
+                prepared = IterableWithLenDataset(
+                    reader,
+                    indices=plan.take(slice(start, start + 8)),
+                    generator=reservoir,
+                    batch_loader_kwargs=iterable.batch_loader_kwargs,
                 )
+                prepared._prepared_indices = True
+                prepared._shuffle_config = config
+                part = list(prepared)
                 actual.extend(
                     flatten(part)
                     if batched
@@ -695,6 +773,54 @@ class TestOffloadPlans:
             assert TrackedReader.high_water == 1
         finally:
             iterator.close()
+
+
+class _ProcessIdentityTransform:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, row):
+        self.calls += 1
+        return {
+            "value": row["value"],
+            "owner_id": id(self),
+            "pid": os.getpid(),
+            "call": self.calls,
+        }
+
+
+@pytest.fixture()
+def tiny_rodataset_roots(tmp_path, monkeypatch):
+    import datasets
+
+    from robo_orchard_lab.dataset.robot.packaging import (
+        DataFrame,
+        DatasetPackaging,
+        EpisodeData,
+        EpisodeMeta,
+        EpisodePackaging,
+    )
+
+    class Rows(EpisodePackaging):
+        @property
+        def features(self):
+            return datasets.Features({"value": datasets.Value("int64")})
+
+        def generate_episode_meta(self):
+            return EpisodeMeta(episode=EpisodeData())
+
+        def generate_frames(self):
+            for index in range(5):
+                yield DataFrame(features={"value": index})
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    roots = [str(tmp_path / name) for name in ("source-a", "source-b")]
+    for root in roots:
+        episode = Rows()
+        DatasetPackaging(episode.features, database_driver="sqlite").packaging(
+            [episode], root, fail_fast=True
+        )
+    return roots
 
 
 class TestOffloadIdentity:
@@ -932,7 +1058,9 @@ class TestOffloadIdentity:
             persistent_workers=True,
         )
         try:
-            epochs = [flatten(list(loader)), flatten(list(loader))]
+            epochs = [flatten(list(loader))]
+            loader.dataset.set_epoch(1)
+            epochs.append(flatten(list(loader)))
             for epoch in epochs:
                 assert Counter(row for _, row in epoch) == {
                     row: 1 for row in range(31)
@@ -1017,41 +1145,17 @@ class TestOffloadIdentity:
             == 1
         )
 
+    @pytest.mark.parametrize("use_group", [False, True])
     def test_real_rodataset_callable_transform_and_reopen(
-        self, tmp_path, monkeypatch
+        self, tmp_path, monkeypatch, tiny_rodataset_roots, use_group
     ):
-        import datasets
-
         from robo_orchard_lab.dataset.robot.dataset import (
             RODataset,
             RODatasetItem,
-        )
-        from robo_orchard_lab.dataset.robot.packaging import (
-            DataFrame,
-            DatasetPackaging,
-            EpisodeData,
-            EpisodeMeta,
-            EpisodePackaging,
+            RODatasetItemGroup,
         )
 
-        class Rows(EpisodePackaging):
-            @property
-            def features(self):
-                return datasets.Features({"value": datasets.Value("int64")})
-
-            def generate_episode_meta(self):
-                return EpisodeMeta(episode=EpisodeData())
-
-            def generate_frames(self):
-                for index in range(5):
-                    yield DataFrame(features={"value": index})
-
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-        root = str(tmp_path / "source")
-        episode = Rows()
-        DatasetPackaging(episode.features, database_driver="sqlite").packaging(
-            [episode], root, fail_fast=True
-        )
+        root = tiny_rodataset_roots[0]
         closed = []
         close = RODataset.close
 
@@ -1070,17 +1174,117 @@ class TestOffloadIdentity:
                 },
             )
             keys.append(item.get_index_cache_key())
+            if use_group:
+                item = RODatasetItemGroup(
+                    dataset_path=str(tmp_path / "source-*"),
+                    transform=item.transform,
+                )
             dataset = DictIterableDataset(
                 [item], offload_num_batches=1, offload_dir=str(cache)
             )
-            assert [row["value"] for row in dataset] == list(
-                range(offset, offset + 5)
+            if use_group:
+                assert all(
+                    leaf.transform is item.transform
+                    for leaf in dataset.dataset_items
+                )
+            values = [row["value"] for row in dataset]
+            assert sorted(values) == sorted(
+                list(range(offset, offset + 5)) * (2 if use_group else 1)
             )
-        assert len(closed) == 10
+        assert len(closed) == (20 if use_group else 10)
         assert keys[0] == keys[1]
         gc.collect()
         assert all(ref() is None for ref in closed)
-        assert len(list(cache.glob("*/base/*.arrow"))) == 1
+        assert len(list(cache.glob("*/base/*.arrow"))) == (
+            2 if use_group else 1
+        )
+
+    @pytest.mark.parametrize("worker_context", ["fork", "spawn"])
+    @pytest.mark.parametrize("prepared", [False, True])
+    def test_group_keeps_shared_callable_across_worker_epochs(
+        self, tmp_path, tiny_rodataset_roots, worker_context, prepared
+    ):
+        if worker_context not in mp.get_all_start_methods():
+            pytest.skip(f"{worker_context} is unavailable")
+        from robo_orchard_lab.dataset.robot.dataset import RODatasetItemGroup
+
+        owner = _ProcessIdentityTransform()
+        group = RODatasetItemGroup(
+            name="sim/source",
+            dataset_path=str(tmp_path / "source-*"),
+            transform=owner,
+        )
+        mixture = DictIterableDataset(
+            [group],
+            shuffle=True,
+            seed=17,
+            resample_ratios={"sim/*": 1.0},
+            max_dataset_concurrency=2,
+            offload_num_batches=1,
+            offload_dir=str(tmp_path / "offload"),
+        )
+        assert [
+            leaf.dataset_path for leaf in mixture.dataset_items
+        ] == tiny_rodataset_roots
+        restored = pickle.loads(pickle.dumps(mixture))
+        assert all(
+            leaf.transform is restored.logical_dataset_items[0].transform
+            for leaf in restored.dataset_items
+        )
+        loader = DataLoader(
+            mixture,
+            batch_size=2,
+            num_workers=2,
+            multiprocessing_context=worker_context,
+            persistent_workers=False,
+        )
+        assert all(
+            leaf.transform is owner for leaf in loader.dataset.dataset_items
+        )
+        if prepared:
+            loader = prepare_data_loader(
+                loader,
+                device=torch.device("cpu"),
+                num_processes=1,
+                process_index=0,
+                put_on_device=False,
+                dispatch_batches=False,
+            )
+        loader_iter = None
+        try:
+            for epoch in range(2):
+                if prepared:
+                    loader.set_epoch(epoch)
+                else:
+                    loader.dataset.set_epoch(epoch)
+                values = []
+                calls_by_pid = {}
+                owner_ids_by_pid = {}
+                loader_iter = iter(loader)
+                for batch in loader_iter:
+                    values.extend(batch["value"].tolist())
+                    for pid, owner_id, call in zip(
+                        batch["pid"].tolist(),
+                        batch["owner_id"].tolist(),
+                        batch["call"].tolist(),
+                        strict=True,
+                    ):
+                        calls_by_pid.setdefault(pid, []).append(call)
+                        owner_ids_by_pid.setdefault(pid, set()).add(owner_id)
+                assert sorted(values) == sorted(list(range(5)) * 2)
+                assert len(calls_by_pid) == 2
+                assert all(len(ids) == 1 for ids in owner_ids_by_pid.values())
+                assert all(
+                    sorted(calls) == list(range(1, len(calls) + 1))
+                    for calls in calls_by_pid.values()
+                )
+        finally:
+            close_dataloader_resources(
+                loader,
+                loader_iter,
+                reason=DataloaderCloseReason.TRAINER_TEARDOWN,
+            )
+        assert owner.calls == 0
 
     def test_failed_base_write_does_not_publish_and_can_retry(
         self, tmp_path, monkeypatch
@@ -1146,101 +1350,305 @@ class TestOffloadIdentity:
 
 
 class TestWeightedAdmission:
-    @pytest.mark.parametrize("batch_size", [1, 4])
-    @pytest.mark.parametrize("capacity", [1, 2, 3])
-    def test_exact_cyclic_row_flow(self, batch_size, capacity, monkeypatch):
-        # Enumerate the complete tiny closed-chain state space. Probabilities
-        # come from the production admission/service paths, not a replay copy.
-        targets = [20, 50, 10]
-        lengths = [6, 9, 1]
-        units = [list(range(length, 0, -batch_size)) for length in lengths]
-        dataset = DictIterableDataset(
-            [TrackedItem(rows=n, source=i) for i, n in enumerate(targets)],
-            shuffle=True,
-            max_dataset_concurrency=capacity,
-            batch_loader_kwargs=BatchLoaderConfig(batch_size=batch_size),
+    @pytest.mark.parametrize(
+        "batch_size,remaining,expected",
+        [
+            (1, {0: 12, 1: 36, 2: 48}, [0.1, 0.3, 0.6]),
+            (4, {0: 1, 1: 3, 2: 4}, [2 / 7, 2 / 7, 3 / 7]),
+        ],
+    )
+    def test_active_weights_preserve_logical_row_shares(
+        self, batch_size, remaining, expected
+    ):
+        view = make_sampling_view(
+            targets=[12, 36, 48, 24],
+            logical_indices=[0, 0, 1, 1],
+            active_ids=[0, 1, 2],
+            segment_remaining=remaining,
+            batch_size=batch_size,
         )
-        dataset._total_indices_length = targets
-        cursors = {
-            i: _OffloadCursor("", "", n, n) for i, n in enumerate(lengths)
-        }
-        draws = []
-
-        def choose(weights):
-            draws.append(weights.copy())
-            return 0
-
-        monkeypatch.setattr(dataset, "_sample_dataset_index", choose)
-        states = [
-            (group, phase)
-            for group in combinations(range(3), capacity)
-            for phase in product(*(range(len(units[i])) for i in group))
-        ]
-        state_index = {state: i for i, state in enumerate(states)}
-        matrix = np.zeros((len(states), len(states)))
-        stationary = []
-        flow = np.zeros(3)
-        for state_idx, (group, phase) in enumerate(states):
-            remaining = {
-                i: units[i][k] for i, k in zip(group, phase, strict=True)
-            }
-            active = [(i, iter(())) for i in group]
-            service = dataset._prepare_dataset_for_iter(
-                active, [], lambda _: iter(()), targets, remaining, cursors
-            )
-            v = np.array(
-                [targets[i] / min(batch_size, remaining[i]) for i in group]
-            )
-            a = np.array(targets) / np.array(lengths)
-            mass = v.sum() * np.prod(a[list(group)] / v)
-            stationary.append(mass)
-            for pos, i in enumerate(group):
-                unit = min(batch_size, remaining[i])
-                flow[i] += mass * service[pos] * unit
-                if phase[pos] + 1 < len(units[i]):
-                    next_phase = list(phase)
-                    next_phase[pos] += 1
-                    destination = (group, tuple(next_phase))
-                    matrix[state_idx, state_index[destination]] += service[pos]
-                    continue
-                survivors = [j for j in group if j != i]
-                pending = [j for j in range(3) if j not in survivors]
-                survivor_remaining = {j: remaining[j] for j in survivors}
-                draws.clear()
-                dataset._prepare_dataset_for_iter(
-                    [(j, iter(())) for j in survivors],
-                    pending.copy(),
-                    lambda _: iter(()),
-                    targets,
-                    survivor_remaining,
-                    cursors,
-                )
-                assert len(draws) == 1
-                for j, admission in zip(pending, draws[0], strict=True):
-                    new_group = tuple(sorted([*survivors, j]))
-                    phase_by_source = dict(zip(group, phase, strict=True))
-                    phase_by_source[j] = 0
-                    destination = (
-                        new_group,
-                        tuple(phase_by_source[k] for k in new_group),
-                    )
-                    matrix[state_idx, state_index[destination]] += (
-                        service[pos] * admission
-                    )
-        stationary = np.array(stationary)
-        stationary /= stationary.sum()
-        np.testing.assert_allclose(matrix.sum(axis=1), 1, atol=1e-14)
-        np.testing.assert_allclose(stationary @ matrix, stationary, atol=1e-14)
+        generator = SamplingProbe([0.0] * 4)
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        assert strategy.choose_active(view) == 0
+        weights = generator.draws[-1]
+        # Hand-derived cases include an inactive member's logical quota and
+        # unequal short yields. Reader count must not multiply group weight.
+        np.testing.assert_allclose(weights, expected)
+        row_mass = weights * np.array(
+            [min(batch_size, remaining[i]) for i in (0, 1, 2)]
+        )
         np.testing.assert_allclose(
-            flow / flow.sum(), np.array(targets) / sum(targets), atol=1e-14
+            np.array([sum(row_mass[:2]), row_mass[2]]) / row_mass.sum(),
+            [0.4, 0.6],
         )
         assert not TrackedReader.events
 
-    @pytest.mark.parametrize("offload", [None, 1, 2])
+    def test_active_weights_follow_delivered_rows_before_cursor_commit(self):
+        view = make_sampling_view(
+            targets=[12, 36, 48, 24],
+            logical_indices=[0, 0, 1, 1],
+            active_ids=[0, 1, 2],
+            remaining_targets={0: 6, 1: 18, 2: 24, 3: 0},
+            segment_remaining={0: 6, 1: 18, 2: 24},
+        )
+        generator = SamplingProbe([0.0] * 4)
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        assert strategy.choose_active(view) == 0
+        np.testing.assert_allclose(generator.draws[-1], [0.125, 0.375, 0.5])
+
+    def test_bootstrap_anchors_by_quota_then_covers_unrepresented_groups(self):
+        view = make_sampling_view(
+            targets=[8, 8, 16],
+            logical_indices=[0, 0, 1],
+            pending_ids=[0, 1, 2],
+        )
+        generator = SamplingProbe([])
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        assert strategy.choose_admission(view) == 0
+        np.testing.assert_allclose(generator.draws[0], [0.5, 0.5])
+        np.testing.assert_allclose(generator.draws[1], [0.5, 0.5])
+        assert (
+            strategy.choose_admission(
+                replace(
+                    view,
+                    pending_ids=(1, 2),
+                    active_ids=(0,),
+                    segment_remaining=MappingProxyType({0: 8}),
+                )
+            )
+            == 2
+        )
+        np.testing.assert_array_equal(generator.draws[2], [1.0])
+        np.testing.assert_array_equal(generator.draws[3], [1.0])
+        assert generator.random_sizes == []
+        assert not TrackedReader.events
+
+    def test_normal_admission_uses_all_live_rows_and_pending_weighted_budget(
+        self,
+    ):
+        view = make_sampling_view(
+            targets=[80, 10, 20, 90, 10],
+            logical_indices=[0, 0, 0, 1, 1],
+            active_ids=[0, 3],
+            pending_ids=[1, 2, 4],
+            remaining_targets={0: 80, 1: 10, 2: 20, 3: 10, 4: 10},
+            residence_rows={1: 10, 2: 20, 4: 10},
+            segment_remaining={0: 80, 3: 10},
+        )
+        generator = SamplingProbe([])
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        strategy.choose_active(view)
+        generator.draws.clear()
+        assert strategy.choose_admission(view) == 1
+        # R=(110,20) includes the active rows. Bbar=(50/3,10) uses
+        # pending r_i weights, giving group masses (6.6,2), then r/P.
+        np.testing.assert_allclose(generator.draws[0], [33 / 43, 10 / 43])
+        np.testing.assert_allclose(generator.draws[1], [1 / 3, 2 / 3])
+        assert dict(view.remaining_targets) == {
+            0: 80,
+            1: 10,
+            2: 20,
+            3: 10,
+            4: 10,
+        }
+
+    @pytest.mark.parametrize(
+        "rows,batch_size,uniform,expected",
+        [
+            (10, 1, 0.0, 1),
+            (10, 1, 0.5, 6),
+            (10, 1, np.nextafter(1.0, 0.0), 10),
+            (10, 4, 0.0, 4),
+            (10, 4, 0.5, 8),
+            (3, 4, 0.5, 3),
+            (4, 4, 0.9, 4),
+            (11, 4, 0.99, 8),
+        ],
+    )
+    def test_initial_residency_budget_preserves_complete_yields(
+        self, rows, batch_size, uniform, expected
+    ):
+        view = make_sampling_view(
+            targets=[rows],
+            logical_indices=[0],
+            pending_ids=[0],
+            initial_residency_slots=1,
+            batch_size=batch_size,
+        )
+        generator = SamplingProbe([uniform])
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        assert (
+            strategy.initial_residency_rows(
+                0, rows=rows, batch_size=batch_size
+            )
+            == expected
+        )
+        assert generator.random_sizes == [1]
+        assert not generator.draws
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    @pytest.mark.parametrize(
+        "batch_size,drop_last", [(None, False), (4, False), (4, True)]
+    )
+    def test_grouped_quotas_rebuild_for_seed_epoch_and_pickle(
+        self, offload, batch_size, drop_last, tmp_path
+    ):
+        targets = [4, 9, 22, 0]
+        dataset = DictIterableDataset(
+            [
+                TrackedMembers(
+                    members=[
+                        TrackedItem(rows=7, source=0),
+                        TrackedItem(rows=18, source=1),
+                    ]
+                ),
+                TrackedMembers(
+                    members=[
+                        TrackedItem(rows=11, source=2),
+                        TrackedItem(rows=0, source=3),
+                    ]
+                ),
+            ],
+            shuffle=True,
+            seed=17,
+            resample_ratios=[0.5, 2.0],
+            max_dataset_concurrency=2,
+            offload_num_batches=offload,
+            offload_dir=str(tmp_path),
+            batch_loader_kwargs=BatchLoaderConfig(
+                batch_size=batch_size, drop_last=drop_last
+            )
+            if batch_size
+            else None,
+        )
+
+        def rows(source):
+            values = list(source)
+            return (
+                flatten(values)
+                if batch_size
+                else [(row["source"], row["row"]) for row in values]
+            )
+
+        first = rows(dataset)
+        assert first == rows(dataset)
+        expected = {
+            i: target // batch_size * batch_size if drop_last else target
+            for i, target in enumerate(targets)
+        }
+        assert Counter(source for source, _ in first) == Counter(expected)
+        dataset.set_epoch(1)
+        epoch1 = rows(dataset)
+        assert Counter(source for source, _ in epoch1) == Counter(expected)
+        restored = pickle.loads(pickle.dumps(dataset))
+        assert rows(restored) == epoch1
+        dataset.set_epoch(0)
+        assert rows(dataset) == first
+        assert TrackedReader.high_water <= 2
+        assert not list(tmp_path.glob("*/iteration-*"))
+
+    @pytest.mark.parametrize("offload", [None, 1])
+    def test_ordered_groups_keep_admission_order_without_rng(
+        self, offload, tmp_path
+    ):
+        generator = torch.Generator().manual_seed(17)
+        dataset = DictIterableDataset(
+            [
+                TrackedMembers(
+                    members=[
+                        TrackedItem(rows=3, source=0),
+                        TrackedItem(rows=3, source=1),
+                    ]
+                ),
+                TrackedItem(rows=3, source=2),
+            ],
+            generator=generator,
+            max_dataset_concurrency=2,
+            offload_num_batches=offload,
+            offload_dir=str(tmp_path),
+        )
+        before = generator.get_state().clone()
+        rows = list(dataset)
+        assert [row["source"] for row in rows] == (
+            [0, 1, 2] * 3 if offload else [0] * 3 + [1] * 3 + [2] * 3
+        )
+        assert torch.equal(generator.get_state(), before)
+        assert TrackedReader.high_water <= 2
+
+    def test_grouped_rank_worker_quotas_through_prepared_loader(
+        self, tmp_path
+    ):
+        combined = []
+        for rank in range(2):
+            dataset = DictIterableDataset(
+                [
+                    TrackedMembers(
+                        members=[
+                            TrackedItem(rows=23, source=0),
+                            TrackedItem(rows=11, source=1),
+                        ]
+                    ),
+                    TrackedItem(rows=7, source=2),
+                ],
+                shuffle=True,
+                seed=17,
+                max_dataset_concurrency=2,
+                offload_num_batches=1,
+                offload_dir=str(tmp_path),
+            ).shard(2, rank)
+            raw_loader = DataLoader(
+                dataset,
+                batch_size=3,
+                num_workers=2,
+                multiprocessing_context="spawn",
+                use_dataset_side_batching=True,
+            )
+            # The Lab loader owns exact batch counts; Accelerate replaces it
+            # with a generic Torch base loader whose iterable has no __len__.
+            expected_batches = len(raw_loader)
+            loader = prepare_data_loader(
+                raw_loader,
+                device=torch.device("cpu"),
+                num_processes=1,
+                process_index=0,
+                put_on_device=False,
+                dispatch_batches=False,
+            )
+            iterator = iter(loader)
+            try:
+                batches = list(iterator)
+                assert len(batches) == expected_batches
+                combined.extend(flatten(batches))
+            finally:
+                close_dataloader_resources(
+                    loader,
+                    iterator,
+                    reason=DataloaderCloseReason.TRAINER_TEARDOWN,
+                )
+        assert Counter(combined) == {
+            (source, row): 1
+            for source, rows in enumerate((23, 11, 7))
+            for row in range(rows)
+        }
+        assert not list(tmp_path.glob("*/iteration-*"))
+
+    @pytest.mark.parametrize(
+        "offload,slots", [(None, 4), (1, 4), (2, 1), (2, 8)]
+    )
     @pytest.mark.parametrize("drop_last", [False, True])
     @pytest.mark.parametrize("rng", ["torch", "numpy"])
     def test_full_quotas_and_short_yields(
-        self, offload, drop_last, rng, tmp_path
+        self, offload, drop_last, rng, slots, tmp_path
     ):
         targets = [0, 1, 2, 7, 18]
 
@@ -1254,25 +1662,93 @@ class TestWeightedAdmission:
                 [TrackedItem(rows=n, source=i) for i, n in enumerate(targets)],
                 shuffle=True,
                 generator=generator,
-                max_dataset_concurrency=2,
+                max_dataset_concurrency=slots,
                 offload_num_batches=offload,
                 offload_dir=str(tmp_path),
                 batch_loader_kwargs=BatchLoaderConfig(
                     batch_size=4, drop_last=drop_last
                 ),
             )
-            return flatten(list(dataset))
+            batches = list(dataset)
+            sizes = {}
+            for batch in batches:
+                source = batch["source"].tolist()
+                assert len(set(source)) == 1
+                sizes.setdefault(source[0], []).append(len(source))
+            return flatten(batches), sizes
 
-        first = run()
-        assert first == run()
+        first, sizes = run()
+        assert (first, sizes) == run()
         expected = {
             i: n // 4 * 4 if drop_last else n
             for i, n in enumerate(targets)
             if n >= 4 or not drop_last
         }
         assert Counter(source for source, _ in first) == Counter(expected)
-        assert TrackedReader.high_water <= 2
+        for source, target in expected.items():
+            if target:
+                assert Counter(sizes[source]) == Counter(
+                    [4] * (target // 4) + ([target % 4] if target % 4 else [])
+                )
+        assert TrackedReader.high_water <= slots
         assert not list(tmp_path.glob("*/iteration-*"))
+
+    @pytest.mark.parametrize("rng", ["torch", "numpy"])
+    @pytest.mark.parametrize("rows", [[], [2, 3]], ids=["empty", "drop-zero"])
+    def test_zero_output_runtime_does_not_prefetch_initial_budgets(
+        self, rng, rows, tmp_path, monkeypatch
+    ):
+        views = []
+        original = DefaultMixtureSamplingStrategy.__init__
+
+        def observe_init(strategy, cfg, *, generator, view):
+            before = (
+                generator.get_state().clone()
+                if rng == "torch"
+                else pickle.dumps(generator.bit_generator.state)
+            )
+            original(strategy, cfg, generator=generator, view=view)
+            views.append(view)
+            if rng == "torch":
+                assert torch.equal(generator.get_state(), before)
+            else:
+                assert pickle.dumps(generator.bit_generator.state) == before
+
+        monkeypatch.setattr(
+            DefaultMixtureSamplingStrategy, "__init__", observe_init
+        )
+        for offload in (None, 1):
+            generator = (
+                torch.Generator().manual_seed(17)
+                if rng == "torch"
+                else np.random.default_rng(17)
+            )
+            start = len(TrackedReader.events)
+            dataset = DictIterableDataset(
+                [TrackedItem(rows=n, source=i) for i, n in enumerate(rows)],
+                shuffle=ShuffleConfig(shuffle=True, chunk_size=2),
+                generator=generator,
+                offload_num_batches=offload,
+                offload_dir=str(tmp_path),
+                batch_loader_kwargs=BatchLoaderConfig(
+                    batch_size=4, drop_last=True
+                ),
+            )
+            assert list(dataset) == []
+            assert views[-1].targets == (0,) * len(rows)
+            assert views[-1].initial_residency_slots == 0
+            # Raw nonempty readers still initialize and finish owned cleanup;
+            # their seed draws occur after the runtime-construction assertion.
+            events = TrackedReader.events[start:]
+            assert {
+                source for kind, source, *rest in events if kind == "open"
+            } == (set(range(len(rows))))
+            assert {
+                source for kind, source, *rest in events if kind == "close"
+            } == (set(range(len(rows))))
+            assert TrackedReader.live == 0
+            assert not list(tmp_path.glob("*/iteration-*"))
+        assert len(views) == 2
 
     @pytest.mark.parametrize("offload", [None, 1])
     def test_zero_output_still_validates_metadata(self, offload, tmp_path):
@@ -1300,7 +1776,7 @@ class TestWeightedAdmission:
         from contextlib import contextmanager
 
         dataset = DictIterableDataset(
-            [TrackedItem(rows=2)],
+            [TrackedItem(rows=1)],
             shuffle=True,
             offload_num_batches=2,
             offload_dir=str(tmp_path),
@@ -1309,14 +1785,13 @@ class TestWeightedAdmission:
         captured = []
 
         @contextmanager
-        def capture():
-            with original() as sources:
+        def capture(context=None):
+            with original(context) as sources:
                 captured.append(sources[1][0])
                 yield sources
 
         monkeypatch.setattr(dataset, "_iteration_sources", capture)
         iterator = iter(dataset)
-        next(iterator)
         next(iterator)
         assert captured[0].cursor == 0
         if close_after_last:
@@ -1325,23 +1800,24 @@ class TestWeightedAdmission:
         else:
             with pytest.raises(StopIteration):
                 next(iterator)
-            assert captured[0].cursor == 2
+            assert captured[0].cursor == 1
 
     @pytest.mark.parametrize("difference", [-1, 1])
     def test_segment_output_mismatch_does_not_commit(
         self, difference, tmp_path, monkeypatch
     ):
-        original = IterableWithLenDataset._iter_prepared_indices
+        original = IterableWithLenDataset._prepare_torch_indices
 
-        def wrong_count(reader, indices, generator):
+        def wrong_count(reader, sampler):
+            indices = original(reader, sampler)
+            if not reader._prepared_indices:
+                return indices
             if difference < 0:
-                indices = indices.take(slice(0, len(indices) - 1))
-            yield from original(reader, indices, generator)
-            if difference > 0:
-                yield {"source": 0, "row": 99}
+                return islice(indices, len(sampler) - 1)
+            return chain(indices, [99])
 
         monkeypatch.setattr(
-            IterableWithLenDataset, "_iter_prepared_indices", wrong_count
+            IterableWithLenDataset, "_prepare_torch_indices", wrong_count
         )
         cursor = _OffloadCursor(
             str(tmp_path), str(tmp_path / "plan.arrow"), 4, 2
@@ -1366,11 +1842,18 @@ class TestWeightedAdmission:
             if rng == "torch"
             else np.random.default_rng(11)
         )
-        dataset = DictIterableDataset([], shuffle=True, generator=generator)
         torch_before = torch.get_rng_state().clone()
         numpy_before = np.random.get_state()
-        weights = np.array([0.1, 0.9], dtype=np.float64)
-        draws = [dataset._sample_dataset_index(weights) for _ in range(50)]
+        view = make_sampling_view(
+            targets=[1, 9],
+            logical_indices=[0, 1],
+            active_ids=[0, 1],
+            segment_remaining={0: 1, 1: 9},
+        )
+        strategy = DefaultMixtureSamplingStrategyConfig()(
+            generator=generator, view=view
+        )
+        draws = [strategy.choose_active(view) for _ in range(50)]
         assert set(draws) == {0, 1}
         assert torch.equal(torch.get_rng_state(), torch_before)
         assert all(
@@ -1400,3 +1883,246 @@ class TestWeightedAdmission:
         )
         with dataset._iteration_sources() as (_, _, targets):
             assert targets == [2, 5]
+
+
+class TestIndexResume:
+    @pytest.mark.parametrize(
+        ("offload", "prefetch"), [(None, True), (2, False), (2, True)]
+    )
+    @pytest.mark.parametrize("self_batched", [False, True])
+    @pytest.mark.parametrize("drop_last", [False, True])
+    def test_skipped_prefix_never_opens_payload_readers(
+        self, monkeypatch, tmp_path, offload, prefetch, self_batched, drop_last
+    ):
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [TrackedItem(rows=19, source=i) for i in range(3)],
+                    shuffle=ShuffleConfig(
+                        shuffle=True, chunk_size=2 if prefetch else None
+                    ),
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                    batch_loader_kwargs=(
+                        BatchLoaderConfig(batch_size=3, drop_last=drop_last)
+                        if self_batched
+                        else None
+                    ),
+                    seed=42,
+                ),
+                batch_size=3,
+                drop_last=drop_last,
+            )
+
+        original = build()
+        iterator = iter(original)
+        for _ in range(4):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        restored = build()
+        restored.load_state_dict(snapshot)
+        assert restored.state_dict()["recovery"]["strategy"] == "index"
+        assert restored.state_dict()["recovery"]["accuracy"] == "unknown"
+
+        contexts = []
+        create_iterator = DictIterableDataset._create_iterator
+        create_reader = TrackedItem._create_dataset
+
+        def observe_context(dataset, context):
+            contexts.append(context)
+            return create_iterator(dataset, context)
+
+        def guarded_reader(item):
+            assert contexts[-1].remaining == 0
+            return create_reader(item)
+
+        monkeypatch.setattr(
+            DictIterableDataset, "_create_iterator", observe_context
+        )
+        monkeypatch.setattr(TrackedItem, "_create_dataset", guarded_reader)
+        remainder = list(restored)
+        assert len(remainder) == len(original) - 4
+        assert restored.state_dict()["delivered_batches"] == len(original)
+        assert contexts[0].remaining == 0
+        assert TrackedReader.live == 0
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    def test_selected_shard_and_partial_segment_restart(
+        self, tmp_path, offload
+    ):
+        anchors = [19, 2, 17, 4, 15, 6, 13, 8, 11, 0, 9, 12]
+        IndiceTable(anchors).save_to_file(str(tmp_path / "selection.arrow"))
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(
+                            rows=20,
+                            root=str(tmp_path),
+                            split="selection",
+                            num_shards=2,
+                            shard_id=1,
+                        )
+                    ],
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        expected = [b["row"].item() for b in original]
+        iterator = iter(original)
+        for _ in range(3):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        restored = build()
+        restored.load_state_dict(snapshot)
+        iterator = iter(restored)
+        assert next(iterator)["row"].item() == expected[3]
+        snapshot2 = restored.state_dict()
+        iterator.close()
+        final = build()
+        final.load_state_dict(snapshot2)
+        assert [b["row"].item() for b in final] == expected[4:]
+        assert TrackedReader.live == 0
+        if offload is not None:
+            for loader in (restored, final):
+                assert loader.dataset.dataset_items[0]._selection_cache is None
+
+    @pytest.mark.parametrize("skip_all", [False, True])
+    def test_fully_skipped_sources_stay_closed(
+        self, monkeypatch, tmp_path, skip_all
+    ):
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(rows=2 if i == 0 else 6, source=i)
+                        for i in range(3)
+                    ],
+                    offload_num_batches=2,
+                    offload_dir=str(tmp_path),
+                    max_dataset_concurrency=1,
+                ),
+                batch_size=1,
+            )
+
+        expected = [batch["source"].item() for batch in build()]
+        original = build()
+        iterator = iter(original)
+        skipped = len(expected) if skip_all else 8
+        for _ in range(skipped):
+            next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        create_reader = TrackedItem._create_dataset
+
+        def guarded_reader(item):
+            assert not skip_all
+            assert item.source != 0
+            return create_reader(item)
+
+        monkeypatch.setattr(TrackedItem, "_create_dataset", guarded_reader)
+        restored = build()
+        restored.load_state_dict(snapshot)
+        assert [b["source"].item() for b in restored] == expected[skipped:]
+        assert TrackedReader.live == 0
+
+    @pytest.mark.parametrize("offload", [None, 2])
+    @pytest.mark.parametrize("prefetch", [False, True])
+    @pytest.mark.parametrize("failure", [False, True])
+    def test_interrupted_index_suffix_closes_readers_and_threads(
+        self, monkeypatch, tmp_path, offload, prefetch, failure
+    ):
+        from robo_orchard_lab.dataset.robot import dataset_ex
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [TrackedItem(rows=128)],
+                    seed=42,
+                    offload_num_batches=offload,
+                    offload_dir=str(tmp_path),
+                    shuffle=ShuffleConfig(
+                        shuffle=True, chunk_size=2 if prefetch else None
+                    ),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        iterator = iter(original)
+        next(iterator)
+        snapshot = original.state_dict()
+        iterator.close()
+        prefetchers = []
+        create_prefetch = dataset_ex.create_prefetch_iterator
+
+        def track_prefetch(*args, **kwargs):
+            iterator = create_prefetch(*args, **kwargs)
+            prefetchers.append(iterator)
+            return iterator
+
+        monkeypatch.setattr(
+            dataset_ex, "create_prefetch_iterator", track_prefetch
+        )
+        if failure:
+
+            def fail_read(reader, index):
+                raise RuntimeError("index suffix failure")
+
+            monkeypatch.setattr(TrackedReader, "__getitem__", fail_read)
+        restored = build()
+        restored.load_state_dict(snapshot)
+        iterator = iter(restored)
+        try:
+            if failure:
+                with pytest.raises(RuntimeError, match="index suffix failure"):
+                    next(iterator)
+            else:
+                next(iterator)
+        finally:
+            iterator.close()
+        assert TrackedReader.live == 0
+        for iterator in prefetchers:
+            thread = iterator._producer_thread
+            assert thread is None or not thread.is_alive()
+
+    def test_reopened_index_suffix_reuses_offload_base_cache(
+        self, monkeypatch, tmp_path
+    ):
+        anchors = [19, 2, 17, 4, 15, 6, 13, 8, 11, 0, 9, 12]
+        IndiceTable(anchors).save_to_file(str(tmp_path / "selection.arrow"))
+
+        def build():
+            return DataLoader(
+                DictIterableDataset(
+                    [
+                        TrackedItem(
+                            rows=20, root=str(tmp_path), split="selection"
+                        )
+                    ],
+                    offload_num_batches=2,
+                    offload_dir=str(tmp_path),
+                ),
+                batch_size=1,
+            )
+
+        original = build()
+        iterator = iter(original)
+        next(iterator)
+        state = original.state_dict()
+        iterator.close()
+
+        def rebuild_forbidden(item, shard_config):
+            raise AssertionError("offload base should already be cached")
+
+        monkeypatch.setattr(TrackedItem, "create_dataset", rebuild_forbidden)
+        restored = build()
+        restored.load_state_dict(state)
+        assert [batch["row"].item() for batch in restored] == anchors[1:]
+        assert TrackedReader.live == 0

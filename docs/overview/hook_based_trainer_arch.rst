@@ -74,8 +74,15 @@ in conjunction with **Hugging Face ``Accelerator``**, manages higher-level opera
 * Moving data and models to the correct device.
 * Wrapping the model, optimizer, and dataloader for distributed training.
 * Handling gradient accumulation (``on_step`` tracks each micro-batch, and ``Accelerator`` determines when to sync gradients and step the optimizer).
+  By default, Accelerate completes a short window at the end of an epoch.
+  With ``sync_with_dataloader=False``, windows can span epochs, and a final
+  unfinished window is not applied when training ends.
 * Performing ``optimizer.step()`` and ``optimizer.zero_grad()`` inside the ``on_optimizer_step`` hook context on optimizer-step boundaries.
-* Calling ``lr_scheduler.step()``, often within ``on_optimizer_step`` or ``on_epoch_end`` depending on the scheduler type.
+* Calling ``lr_scheduler.step()`` during training without a validation metric.
+  Metric-based schedulers such as ``ReduceLROnPlateau`` are not supported by
+  this trainer. DeepSpeed-owned schedulers follow the engine configuration.
+  A DeepSpeed scheduler factory is resolved by the engine, so the trainer's
+  early validation does not inspect its result.
   With DeepSpeed, the engine may perform the optimizer step during backward; the trainer observes the committed progress and reports it through ``on_optimizer_step`` instead of owning the low-level step call.
 
 Role of ``PipelineHookArgs``
@@ -84,6 +91,129 @@ At every hook trigger point (i.e., within the ``on_enter`` and ``on_exit`` metho
 an instance of ``PipelineHookArgs`` is passed. This object provides rich contextual information about the current state of the pipeline,
 including epoch/step IDs, the current micro-batch data, model outputs, computed loss, and references to the ``accelerator``, ``optimizer``, etc.
 This allows hooks to make informed decisions and perform relevant actions.
+
+**Backward-loss migration.** ``PipelineHookArgs`` does not publish the tensor passed to backward. The
+deprecated ``reduced_backward_loss`` constructor input remains only so old
+hook factories can construct the context; its value is discarded. Reading
+either ``reduced_backward_loss`` or the retired ``reduce_loss`` alias raises
+``RuntimeError`` even after compatible construction. This is deliberately a
+fail-closed migration, not a loss-value compatibility layer. A hook that
+needs a reportable loss must read a loss entry that the model explicitly
+places in ``model_outputs``. That entry is the supported hook contract; it is
+not assumed to be the tensor used for backward.
+
+**Loss aggregation.** ``LossTracker`` accumulates detached local sum/count
+pairs from every micro-step and performs one packed ``sum`` reduction only at
+the completed accumulation-window logging boundary, including AMP skips. With
+``accumulate_grad_steps=1`` this is numerically equivalent to the former
+per-update mean reduction; the delayed boundary is intentional so multi-step
+accumulation and uncommitted optimizer steps are handled correctly. A logging
+window infers its complete loss-key set from the first update. Every later
+update in that window must publish exactly the same set on every rank; the
+tracker does not synchronize key presence or fill missing keys. A completed
+logging boundary or an exception clears the window,
+so the next window may establish a different key set. The old two-argument
+``LossTracker.update(accelerator, model_outputs)`` call shape remains accepted,
+but the accelerator is ignored and the retired mutable cache fields are not a
+supported extension point. A custom ``update`` override must delegate to
+``super().update`` to contribute to the canonical aggregation; arbitrary
+override-owned state is not reconstructed.
+
+Trainer checkpoints do not persist ``LossTracker`` or ``MetricTracker``
+aggregation state. A logging or reset interval crossing a restart may report
+only post-resume updates until the next reset. The trainer warns on resume;
+metric names and logging boundaries remain unchanged.
+
+**Checkpoint persistence.** For supported trainer/data recovery configurations,
+at a completed optimizer-step boundary the trainer records its processed batch
+progress and data recovery information for each rank. It delegates file
+saving and retention to Accelerate. It does not restore unfinished gradient
+accumulation. There is no directory-level atomic publication or rollback: an
+interrupted save may leave partial files, and automatic retention may delete
+older checkpoints before a new save finishes. Accelerate loads training state
+and global RNG; data recovery uses the saved position. When resuming within an
+epoch, the prepared iteration adapter preserves the post-load training RNG across data skipping;
+random behavior in custom hooks and transforms is not guaranteed to replay.
+For supported recovery configurations, if a checkpoint lacks a current
+DataLoader snapshot, the trainer warns and replays the consumed epoch prefix.
+Its data order and position may differ. An unfinished accumulation window in a
+native checkpoint is restarted with a warning; its uncheckpointed gradients
+are not recovered. Trainer/data recovery excludes DeepSpeed/FSDP, node-local
+checkpoints, and external stateful loaders; native saving remains available.
+To skip prefix replay explicitly, pass
+``ResumeCheckpointConfig(resume_from=path, data_resume_mode="epoch_start")``.
+The trainer keeps the saved epoch and global progress and starts at the first
+batch of that epoch. Model, optimizer, scheduler and training RNG still load
+from the checkpoint. Previously processed samples can be trained on again.
+For a seeded ``DictIterableDataset`` with matching data/worker layout and
+saved per-worker consumption counts, the loader automatically skips historical
+payload reads. Ordinary configurations use worker-prefix recovery. Sample
+prefetch and offload use index-only recovery, advancing mixture decisions,
+index plans and residency counters before opening payload readers. Prefetch
+buffers restart at the suffix, accepting changed order and possible boundary
+duplication or omission. Recovery remains marked with unknown accuracy.
+Normal offload resumes when payload reading begins. Index plans may use
+temporary files, and source counting still uses the item's metadata contract.
+No extra option is required in ``ResumeCheckpointConfig`` or standalone
+``loader.load_state_dict(state)`` calls. Old batch-replay snapshots also use
+the fast path when their saved worker metadata is sufficient. Otherwise the
+loader retains warned batch replay. Re-saving a recovered position never
+upgrades unknown accuracy to worker-local accuracy.
+Recovery capability is checked at every save. If a temporary limitation
+is removed, later saves can capture data recovery state again; an earlier
+native-only save does not permanently downgrade the running trainer.
+``ResumeCheckpointConfig.load_state`` applies Lab training recovery checks
+and resets a registered trainer's accumulation phase after native loading
+finishes. The generic ``utils.huggingface.accelerator_load_state`` only handles
+local/remote loading and staging cleanup: it delegates registered custom
+objects to Accelerate and preserves the native loaded phase. Registering
+``TrainerProgressState`` alone does not enable training policy in that helper.
+Once training, a hook or saving raises an error, checkpoint behavior is
+undefined. There is no cross-rank checkpoint error-coordination guarantee; the
+trainer attempts its normal DataLoader cleanup.
+
+Prepared Data in Custom Training Loops
+----------------------------------------------------------
+
+``utils.accelerate.prepare_data_loader`` prepares a loader once and binds its
+sampling and recovery owners. Use ``iterate_prepared_loader`` to manage an
+epoch in a handwritten loop; ``HookBasedTrainer`` uses the same boundary.
+The context owns epoch binding, staged data recovery, first-fetch RNG
+restoration, read-failure/EOF coordination and iterator cleanup. All ranks
+must follow the same fetch and post-batch stop-check sequence. Notification
+cannot release a peer blocked outside those checks.
+
+.. code-block:: python
+
+    from robo_orchard_lab.utils.accelerate import (
+        iterate_prepared_loader,
+        prepare_data_loader,
+    )
+
+    loader = prepare_data_loader(accelerator, loader)
+    model, optimizer = accelerator.prepare(model, optimizer)
+    for epoch in range(num_epochs):
+        with iterate_prepared_loader(accelerator, loader, epoch=epoch) as batches:
+            for batch in batches:
+                with accelerator.accumulate(model):
+                    loss = compute_loss(model, batch)
+                    accelerator.backward(loss)
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    if accelerator.sync_gradients:
+                        batches.commit()
+                if batches.should_stop(local_stop=reached_training_limit()):
+                    break
+            else:
+                continue
+            break
+
+``commit()`` latches the processed Lab data position at a completed optimizer
+window, including AMP-skipped updates. Call it before checkpoint hooks run.
+The loop owns model updates, scheduler calls, hooks, progress counters and
+checkpoint persistence; this context does not save training state. On normal
+EOF, persistent workers may remain available for the next epoch. Early exit
+and errors close the active iteration through the existing loader lifecycle.
 
 Training and Evaluation Modes
 ----------------------------------------------------------

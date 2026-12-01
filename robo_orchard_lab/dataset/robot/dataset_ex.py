@@ -15,11 +15,13 @@
 # permissions and limitations under the License.
 
 from __future__ import annotations
+import copy
 import hashlib
 import inspect
 import json
 import math
 import os
+import pickle
 import re
 import shutil
 import socket
@@ -28,8 +30,12 @@ import unicodedata
 import warnings
 from abc import ABCMeta, abstractmethod
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from functools import partial
+from multiprocessing.context import get_spawning_popen
+from multiprocessing.sharedctypes import RawValue
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -58,7 +64,24 @@ from robo_orchard_lab.dataset.robot._prefetch import (
     close_iterators_best_effort,
     create_prefetch_iterator,
 )
+from robo_orchard_lab.dataset.robot._resume import (
+    _SKIPPED_ITEM,
+    _IterationSkip,
+    _LoaderResumeRuntime,
+    _native_loader_kwargs,
+    _replay_skipped_outputs,
+    _SkipCollate,
+    _validate_skip_n_items,
+)
+from robo_orchard_lab.dataset.robot.sampling_strategy import (
+    DefaultMixtureSamplingStrategy,
+    DefaultMixtureSamplingStrategyConfig,
+    MixtureSamplingStrategy,
+    MixtureSamplingStrategyConfig,
+    MixtureSamplingView,
+)
 from robo_orchard_lab.dataset.sampler import (
+    DEFAULT_SAMPLING_SEED,
     ChunkedIndiceTable,
     IndiceTable,
     IndiceTableSampler,
@@ -276,6 +299,11 @@ class DataLoader(TorchDataLoader):
     When ``use_dataset_side_batching`` is True and the input dataset is a
     supported iterable dataset without ``batch_loader_kwargs``, this loader
     will internally enable aligned ``batch_loader_kwargs`` on a cloned dataset.
+    A seeded ``DictIterableDataset`` is also cloned when batching is disabled:
+    each loader owns its sampling epoch and does not mutate the input or a
+    sibling loader's sampling state. Without an explicit loader generator,
+    worker startup uses a private stream derived from the Torch run seed and
+    global rank, independently of framework sampling and the model RNG.
 
     Args:
         dataset: The dataset to load.
@@ -344,6 +372,7 @@ class DataLoader(TorchDataLoader):
         use_dataset_side_batching: bool = False,
         **kwargs,
     ):
+        worker_prefix_source_known = type(dataset) is DictIterableDataset
         dataloader_kwargs = self._bind_dataloader_kwargs(
             dataset=dataset,
             args=args,
@@ -384,6 +413,114 @@ class DataLoader(TorchDataLoader):
             )
 
         super().__init__(**dataloader_kwargs)
+        self._resume_runtime = _LoaderResumeRuntime(
+            self, worker_prefix_source_known=worker_prefix_source_known
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Serialize inactive loader state without runtime iterator owners."""
+        if (
+            self._resume_runtime._live_iterators()
+            or self._iterator is not None
+        ):
+            raise RuntimeError(
+                "cannot pickle a loader with an active iterator"
+            )
+        if (
+            self._dataloader is not None
+            and getattr(self._dataloader, "_iterator", None) is not None
+        ):
+            raise RuntimeError("cannot pickle a loader with a persistent pool")
+        state = self.__dict__.copy()
+        state["_dataloader"] = None
+        state["_iterator"] = None
+        state["_pickled_dataset_loader_alias"] = (
+            isinstance(self.dataset, DictIterableDataset)
+            and self.dataset._generator is self.generator
+        )
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Recreate private runtime ownership after deserialization."""
+        alias = state.pop("_pickled_dataset_loader_alias", False)
+        self.__dict__.update(state)
+        if alias and isinstance(self.dataset, DictIterableDataset):
+            self.dataset._generator = self.generator
+
+    @classmethod
+    def _from_prepared_base(
+        cls, base: TorchDataLoader, *, source_loader: DataLoader
+    ) -> DataLoader:
+        """Rebind an unstarted prepared base without repeating its sharding.
+
+        ``base`` supplies the actual dataset, sampler, and normalized native
+        options. ``source_loader`` supplies Lab's effective batching
+        metadata and source-type recovery capability. Call this before the
+        prepared base is iterated; an owner-held iterator is rejected.
+        """
+        if type(base) is not TorchDataLoader:
+            raise TypeError(
+                "prepared base must be an ordinary PyTorch DataLoader"
+            )
+        if getattr(base, "_iterator", None) is not None:
+            raise RuntimeError("cannot replace an active prepared base")
+        result = cls.__new__(cls)
+        result._uses_dataset_batch_loader = (
+            source_loader._uses_dataset_batch_loader
+        )
+        result._effective_batch_size = source_loader._effective_batch_size
+        result._effective_drop_last = source_loader._effective_drop_last
+        TorchDataLoader.__init__(result, **_native_loader_kwargs(base))
+        if (
+            getattr(source_loader, "_default_worker_generator", None)
+            is (result.generator)
+            and result.generator is not None
+        ):
+            result._default_worker_generator = result.generator
+            result._worker_run_seed = source_loader._worker_run_seed
+            result._worker_seed_rank = source_loader._worker_seed_rank
+        result._resume_runtime = _LoaderResumeRuntime(
+            result,
+            prepared=True,
+            worker_prefix_source_known=(
+                source_loader._resume_runtime._worker_prefix_source_known
+            ),
+        )
+        return result
+
+    def _get_sampling_seed(self) -> int | None:
+        """Return the framework sampling seed when its owner is known."""
+        return self._resume_runtime._get_sampling_seed(self)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Copy the delivered data position and its recovery capability.
+
+        Worker counts cover delivered native outputs, not prefetch. Recovery
+        requires unchanged data and topology and does not preserve cross-worker
+        order or user processing state. Other iterable configurations replay
+        batches with unknown accuracy. Concurrent iterators cannot be saved.
+        """
+        return self._resume_runtime.state_dict(self)
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Validate and stage a data position for the next iterator.
+
+        Active iterators are rejected; a kept persistent pool is closed so
+        its worker dataset copies cannot retain the old position.
+
+        For a supported DictIterableDataset, skip the saved worker prefixes
+        without reading historical payloads. Sample prefetch and offload
+        restart buffers with unknown recovery accuracy. Otherwise replay
+        batches. Keep the data and iteration configuration unchanged.
+        """
+        self._resume_runtime.load_state_dict(self, state)
+
+    def _notify_epoch(self, epoch: int) -> None:
+        """Notify an inactive loader of an epoch without starting workers."""
+        self._resume_runtime._notify_epoch(self, epoch)
+
+    def __iter__(self) -> Iterator[Any]:
+        return self._resume_runtime.iterate(self)
 
     def __len__(self) -> int:
         """Return the batch count using the effective batching layer.
@@ -435,10 +572,14 @@ class DataLoader(TorchDataLoader):
             isinstance(dataset, DictIterableDataset)
             and dataset.offload_num_batches is not None
         )
+        should_clone_for_sampling = isinstance(
+            dataset, DictIterableDataset
+        ) and (dataset._sampling_seed is not None or dataset._shuffle.shuffle)
         if not (
             uses_dataset_batch_loader
             or should_clone_for_shuffle
             or should_clone_for_offload
+            or should_clone_for_sampling
         ):
             return dataset, False, None
 
@@ -467,18 +608,23 @@ class DataLoader(TorchDataLoader):
                 batch_loader_kwargs=aligned_batch_loader_kwargs,
                 resample_ratio=dataset.resample_ratio,
             )
+            cloned_dataset._sampling_seed = dataset._sampling_seed
         elif isinstance(dataset, DictIterableDataset):
             cloned_dataset = DictIterableDataset(
                 datasets=dataset.logical_dataset_items,
                 shuffle=aligned_shuffle_config,
                 shard_kwargs=dataset.shard_kwargs,
-                generator=dataset._generator,
+                generator=dataset._generator_for_native_clone(),
                 batch_loader_kwargs=aligned_batch_loader_kwargs,
                 max_dataset_concurrency=dataset._max_dataset_concurrency,
                 resample_ratios=dataset._logical_resample_ratios,
                 offload_num_batches=dataset.offload_num_batches,
                 offload_dir=dataset.offload_dir,
+                seed=dataset._sampling_seed,
+                sampling_strategy=dataset.sampling_strategy,
             )
+            if cloned_dataset._sampling_seed is not None:
+                cloned_dataset.set_epoch(dataset._sampling_epoch.value)
             cloned_dataset._offload_batch_size = (
                 aligned_batch_loader_kwargs.batch_size
                 if aligned_batch_loader_kwargs is not None
@@ -882,8 +1028,11 @@ class IterableWithLenDataset(
             processors in `accelerate`. Defaults to None, which means the
             default sharding strategy will be used (contiguous shards).
         generator (torch.Generator | np.random.Generator | None, optional): An
-            optional generator to use for shuffling. If None, a new generator
-            will be created with a random seed. Defaults to None.
+            optional generator to use for shuffling. Cannot be combined with
+            ``seed``. Defaults to None.
+        seed (int | None, optional): Seed for a private sampling generator.
+            If neither seed nor generator is supplied,
+            ``DEFAULT_SAMPLING_SEED`` is used. Must be in ``[0, 2**64)``.
         batch_loader_kwargs (BatchLoaderConfig | dict | None, optional): An
             optional configuration for using a batch loader. If provided, the
             dataset will be wrapped with a DataLoader to return batches
@@ -897,7 +1046,8 @@ class IterableWithLenDataset(
     Raises:
         TypeError: If ``resample_ratio`` is not numeric.
         ValueError: If indices cannot be inferred, the ratio is not finite and
-            positive, or non-unit resampling is requested without shuffling.
+            positive, non-unit resampling is requested without shuffling,
+            ``seed`` is invalid, or both seed and generator are provided.
 
     """  # noqa: E501
 
@@ -914,7 +1064,17 @@ class IterableWithLenDataset(
         generator: torch.Generator | np.random.Generator | None = None,
         batch_loader_kwargs: BatchLoaderConfig | dict | None = None,
         resample_ratio: float = 1.0,
+        *,
+        seed: int | None = None,
     ):
+        if seed is not None and (
+            isinstance(seed, bool)
+            or not isinstance(seed, int)
+            or not 0 <= seed < 2**64
+        ):
+            raise ValueError("seed must be an integer in [0, 2**64).")
+        if seed is not None and generator is not None:
+            raise ValueError("seed and generator cannot be combined.")
         logger.debug(
             "Initializing IterableWithLenDataset with shuffle config: %s, "
             "shard config: %s and batch loader kwargs: %s",
@@ -943,6 +1103,10 @@ class IterableWithLenDataset(
                 "resample_ratio values other than 1.0 require shuffle=True."
             )
 
+        if generator is None:
+            seed = DEFAULT_SAMPLING_SEED if seed is None else seed
+            generator = torch.Generator().manual_seed(seed)
+        self._sampling_seed = seed
         self.indice_sampler = IndiceTableSampler(
             indices=indices,
             shuffle=self._shuffle_config.shuffle,
@@ -1003,7 +1167,7 @@ class IterableWithLenDataset(
             shard_id=index,
             contiguous=self.shard_kwargs.contiguous,
         )
-        return IterableWithLenDataset(
+        result = IterableWithLenDataset(
             dataset=self.dataset,
             indices=shard_sampler.table,
             shard_kwargs=self.shard_kwargs,
@@ -1012,12 +1176,14 @@ class IterableWithLenDataset(
             batch_loader_kwargs=self.batch_loader_kwargs,
             resample_ratio=self.resample_ratio,
         )
+        result._sampling_seed = self._sampling_seed
+        return result
 
     def take(
         self, key: int | slice | range | Iterator[int]
     ) -> IterableWithLenDataset[DatasetType]:
         """Return a new IterableWithLenDataset with the rows specified by key."""  # noqa: E501
-        return IterableWithLenDataset(
+        result = IterableWithLenDataset(
             dataset=self.dataset,
             indices=self.indice_sampler.table.take(key),
             shard_kwargs=self.shard_kwargs,
@@ -1026,6 +1192,8 @@ class IterableWithLenDataset(
             batch_loader_kwargs=self.batch_loader_kwargs,
             resample_ratio=self.resample_ratio,
         )
+        result._sampling_seed = self._sampling_seed
+        return result
 
     def iter(
         self, batch_size: int, drop_last_batch: bool = False
@@ -1069,7 +1237,44 @@ class IterableWithLenDataset(
             batch_config,
         )
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
+        context = getattr(self, "_parent_skip_context", None)
+        if context is not None:
+            return self._create_iterator(context, consume_skip=False)
+        return self.create_iterator(skip_n_items=0)
+
+    def create_iterator(self, *, skip_n_items: int = 0) -> Iterator[Any]:
+        """Create one worker-local iterator starting after native yields.
+
+        The unit is one sample, or one dataset-side batch when configured.
+        The skipped index prefix is not read when sample prefetching is off;
+        reservoir-prefetched streams instead replay and discard their prefix.
+        This position applies to this iterator only.
+
+        Args:
+            skip_n_items: Non-negative number of native outputs to skip.
+
+        Returns:
+            An iterator over the remaining native outputs.
+
+        Raises:
+            ValueError: If the skip count is not a non-negative integer.
+        """
+        _validate_skip_n_items(skip_n_items)
+        if not skip_n_items:
+            return self._create_iterator(None, consume_skip=False)
+        # Dataset-side batching still prefetches in its unbatched view.
+        if skip_n_items and _uses_sample_prefetch(self._shuffle_config, None):
+            return _replay_skipped_outputs(
+                self._create_iterator(None, consume_skip=False), skip_n_items
+            )
+        return self._create_iterator(
+            _IterationSkip(skip_n_items), consume_skip=True
+        )
+
+    def _create_iterator(
+        self, context: _IterationSkip | None, *, consume_skip: bool
+    ) -> Iterator[Any]:
         """Yield the worker-local logical stream with optional prefetching.
 
         PyTorch worker sharding is applied before resampling. Prefetch
@@ -1096,15 +1301,35 @@ class IterableWithLenDataset(
                 shuffle=indice_sampler.shuffle,
                 generator=source_generator,
             )
-        iterator = _wrap_with_prefetch_if_needed(
-            self._iter_impl(indice_sampler),
-            shuffle_config=self._shuffle_config,
-            generator=prefetch_generator,
-            batch_loader_kwargs=self.batch_loader_kwargs,
-        )
+        iterator = self._iter_impl(indice_sampler, context)
         primary_exc: BaseException | None = None
         try:
+            # Consume historical indices synchronously. A producer thread
+            # would read ahead before the parent commits the skipped yield.
+            while (
+                context is not None
+                and context.approximate
+                and context.remaining
+            ):
+                try:
+                    next(iterator)
+                except StopIteration:
+                    return
+                # DictIterableDataset commits this shared prefix count.
+                yield _SKIPPED_ITEM
+            iterator = _wrap_with_prefetch_if_needed(
+                iterator,
+                shuffle_config=self._shuffle_config,
+                generator=prefetch_generator,
+                batch_loader_kwargs=self.batch_loader_kwargs,
+            )
             for item in iterator:
+                if context is not None and context.remaining:
+                    if consume_skip:
+                        context.remaining -= 1
+                        continue
+                    yield _SKIPPED_ITEM
+                    continue
                 yield item
         except BaseException as exc:
             primary_exc = exc
@@ -1140,44 +1365,6 @@ class IterableWithLenDataset(
             self._prepare_torch_indices(sampler),
             prefetch_generator,
         )
-
-    def _iter_prepared_indices(
-        self,
-        indices: IndiceTable,
-        prefetch_generator: torch.Generator | np.random.Generator | None,
-    ) -> Iterator[Any]:
-        """Read a finite plan already sharded, shuffled and resampled.
-
-        The finite view reaches the sample reader before prefetching. The
-        ordinary sample prefetcher and optional inner loader retain their
-        batching responsibilities; no worker sharding or sampling is repeated.
-        """
-        prepared = IterableWithLenDataset(
-            dataset=self.dataset,
-            indices=indices,
-            generator=prefetch_generator,
-        )
-        prepared._prepared_indices = True
-        prepared._shuffle_config = self._shuffle_config
-        iterator = (
-            iter(prepared)
-            if self.batch_loader_kwargs is None
-            else iter(
-                TorchDataLoader(
-                    prepared,
-                    num_workers=0,
-                    **self.batch_loader_kwargs.to_dict(),
-                )
-            )
-        )
-        primary_exc: BaseException | None = None
-        try:
-            yield from iterator
-        except BaseException as exc:
-            primary_exc = exc
-            raise
-        finally:
-            close_iterators_best_effort([iterator], primary_exc=primary_exc)
 
     @property
     def total_iterator_length(self) -> int:
@@ -1247,7 +1434,11 @@ class IterableWithLenDataset(
             f"resample_ratio={self.resample_ratio})"
         )
 
-    def _iter_indices(self, indice_iter: Iterable[int]) -> Iterator[Any]:
+    def _iter_indices(
+        self,
+        indice_iter: Iterable[int],
+        context: _IterationSkip | None = None,
+    ) -> Iterator[Any]:
         """Yield samples for the provided indices.
 
         When the wrapped dataset implements ``__getitems__``, this helper uses
@@ -1257,18 +1448,34 @@ class IterableWithLenDataset(
         dataset = self.dataset
         if not hasattr(dataset, "__getitems__"):
             for idx in indice_iter:
-                yield dataset[idx]
+                if context is not None and context.remaining:
+                    yield _SKIPPED_ITEM
+                else:
+                    yield dataset[idx]
             return
 
         batch_indices: list[int] = []
         for idx in indice_iter:
             batch_indices.append(int(idx))
             if len(batch_indices) >= _DEFAULT_VIRTUAL_GETITEMS_BATCH_SIZE:
-                yield from dataset.__getitems__(batch_indices)  # type: ignore[attr-defined]
+                yield from self._read_index_batch(batch_indices, context)
                 batch_indices = []
 
         if batch_indices:
-            yield from dataset.__getitems__(batch_indices)  # type: ignore[attr-defined]
+            yield from self._read_index_batch(batch_indices, context)
+
+    def _read_index_batch(
+        self, indices: list[int], context: _IterationSkip | None
+    ) -> Iterator[Any]:
+        """Keep index lookahead while skipping without reading old samples."""
+        index = 0
+        while index < len(indices):
+            if context is not None and context.remaining:
+                index += 1
+                yield _SKIPPED_ITEM
+            else:
+                yield from self.dataset.__getitems__(indices[index:])  # type: ignore[attr-defined]
+                return
 
     def _iter_resampled_indices(
         self,
@@ -1319,6 +1526,7 @@ class IterableWithLenDataset(
         self,
         indice_sampler: IndiceTableSampler,
         batch_loader_kwargs: BatchLoaderConfig,
+        context: _IterationSkip | None = None,
     ) -> Iterator[Any]:
         """Yield dataset-side batches and close the inner iterator.
 
@@ -1342,18 +1550,28 @@ class IterableWithLenDataset(
             self._shuffle_config,
             batch_loader_kwargs,
         )
+        sample_view = IterableWithLenDataset(
+            dataset=self.dataset,
+            indices=indice_sampler.table,
+            shard_kwargs=self.shard_kwargs,
+            shuffle=self._shuffle_config,
+            generator=indice_sampler.generator,
+            batch_loader_kwargs=None,
+            resample_ratio=self.resample_ratio,
+        )
+        sample_view._parent_skip_context = context
+        sample_view._prepared_indices = self._prepared_indices
+        loader_kwargs = batch_loader_kwargs.to_dict()
+        if context is not None:
+            collate_fn = loader_kwargs.get("collate_fn")
+            if collate_fn is None:
+                collate_fn = torch.utils.data.default_collate
+            loader_kwargs["collate_fn"] = _SkipCollate(context, collate_fn)
         inner_loader = torch.utils.data.DataLoader(
-            dataset=IterableWithLenDataset(
-                dataset=self.dataset,
-                indices=indice_sampler.table,
-                shard_kwargs=self.shard_kwargs,
-                shuffle=self._shuffle_config,
-                generator=indice_sampler.generator,
-                batch_loader_kwargs=None,
-                resample_ratio=self.resample_ratio,
-            ),
+            dataset=sample_view,
             num_workers=0,
-            **batch_loader_kwargs.to_dict(),
+            generator=torch.Generator().manual_seed(0),
+            **loader_kwargs,
         )
         inner_iter = iter(inner_loader)
         primary_exc: BaseException | None = None
@@ -1372,6 +1590,7 @@ class IterableWithLenDataset(
     def _iter_impl(
         self,
         indice_sampler: IndiceTableSampler | None = None,
+        context: _IterationSkip | None = None,
     ) -> Iterator[Any]:
         """Prepare indices, then read samples through the common reader.
 
@@ -1383,12 +1602,12 @@ class IterableWithLenDataset(
             indice_sampler = self.indice_sampler
         if self.batch_loader_kwargs is not None:
             yield from self._iter_batches(
-                indice_sampler, self.batch_loader_kwargs
+                indice_sampler, self.batch_loader_kwargs, context
             )
             return
 
         yield from self._iter_indices(
-            self._prepare_torch_indices(indice_sampler)
+            self._prepare_torch_indices(indice_sampler), context
         )
 
     def _prepare_torch_indices(
@@ -1716,10 +1935,14 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     ``round(member_sharded_rows * ratio)``. Thus groups do not introduce a
     concatenated runtime dataset or group-level rounding.
 
-    Shuffled mixing weights both reader admission and active sample/batch
-    selection by effective worker-local epoch row targets, compensating for
-    each selection's output size. This preserves the bounded reader pool and
-    exact epoch quotas; it does not guarantee IID finite-window proportions.
+    The default shuffled policy starts with a quota-weighted logical anchor
+    and uniform uncovered logical groups. Normal admissions use live remaining
+    logical rows and pending residency lengths, then choose physical members
+    by remaining rows. With offload, initial reader budgets are jittered;
+    later residencies retain the normal cap/tail rule. Active sample/batch
+    selection uses remaining logical and physical row quotas, compensating
+    for each yield's output size. The reader pool stays bounded and epoch
+    quotas remain exact; finite-window proportions need not be IID.
 
     ``resample_ratios`` has four construction-time forms:
 
@@ -1727,18 +1950,21 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     - One ``float``: apply the same ratio to every item.
     - An ``Iterable[float]``: provide one ratio per logical input, in
       ``datasets`` order.
-    - A ``dict[str, float]``: apply ratios by logical item name path prefix.
+    - A ``dict[str, float]``: apply ratios by logical name, glob or path prefix.
 
-    Dict keys and item names are lowercase relative paths whose segments match
-    ``[a-z0-9][a-z0-9._-]*``. Matching is by complete path segment: ``"a"``
-    matches ``"a"`` and ``"a/..."``, but not ``"abc"``. The deepest matching
-    key wins, and an item with no matching key uses ``1.0``. In dict mode, every
-    logical input must have a unique leaf name: ``"a"`` cannot coexist with
-    ``"a/b"``. A group's physical members do not need names; its parent name
-    is the one validated and matched.
-    Every dict key must match at least one item, so misspelled rules fail during
-    construction instead of silently doing nothing. Scalar and iterable forms
-    do not require item names.
+    Dict rules match logical names, including group names:
+
+    - Names are unique lowercase leaf paths: ``a`` and ``a/b`` cannot coexist.
+      Plain name segments match ``[a-z0-9][a-z0-9._-]*``.
+    - Plain keys match complete path prefixes: ``a`` matches ``a/b``, not
+      ``abc``. Globs match the whole name case-sensitively; ``*``, ``?`` and
+      ``[...]`` stay within one segment. ``**`` is only allowed as a complete
+      segment, where it spans zero or more segments.
+    - Priority is exact name, then glob, then longest plain prefix, then ``1.0``.
+      Different ratios from overlapping globs are an error unless an exact
+      rule overrides them. Every key must match at least one logical name.
+
+    Scalar and iterable forms do not require item names.
 
     For every form, ratios must be finite and strictly positive; any final ratio
     other than ``1.0`` requires ``shuffle=True``. Ratios are resolved once at
@@ -1770,8 +1996,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             )
             # The resolved ratios are [2.0, 0.5], in datasets order.
 
-        Use dict keys to weight a path subtree, then override a more specific
-        leaf or subtree:
+        Combine a prefix, a segment glob and an exact override:
 
         .. code-block:: python
 
@@ -1782,9 +2007,9 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                     training_items["d/e"],
                 ],
                 shuffle=True,
-                resample_ratios={"a": 0.5, "a/b": 2.0},
+                resample_ratios={"a": 0.5, "a/*": 1.5, "a/b": 2.0},
             )
-            # Resolved ratios: [2.0, 0.5, 1.0].
+            # a/b: 2.0 (exact), a/c: 1.5 (glob), d/e: 1.0 (default).
 
         Group several physical RODataset roots under one logical path without
         concatenating them. The ratio is resolved from the group's name and
@@ -1811,19 +2036,6 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             # Each physical path targets round(its own sharded row count * 2.0).
             # summary() keeps one logical "open_x/bridge" leaf.
 
-        Dict paths are a namespace, not arbitrary string prefixes. For
-        example, this configuration is rejected because dataset item names
-        must be leaves of one tree:
-
-        .. code-block:: python
-
-            invalid = DictIterableDataset(
-                datasets=[training_items["a"], training_items["a/b"]],
-                shuffle=True,
-                resample_ratios={"a": 1.0},
-            )
-            # Raises ValueError: "a" is an ancestor of "a/b".
-
     In multi-worker loading, every child dataset is physically sharded first
     and resampled only within that shard.
 
@@ -1831,6 +2043,13 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     row level. Every physical item owns its own batch stream, so a group does
     not form batches across member boundaries and ``drop_last`` applies to
     each member's final incomplete batch.
+
+    The default shuffled policy uses each input item or group as one logical
+    fairness unit for active service, compensating for physical membership and
+    yield row counts. Reader admissions use randomized physical residencies.
+    This preserves complete-epoch quotas, but absent logical sources and
+    finite reader residencies can still cause uneven short windows. Changing
+    grouping or upgrading the scheduler can change shuffled delivery order.
 
     Item names for :meth:`summary` come from :attr:`DatasetItemNode.name`.
     Unnamed items use ``(unnamed #0)``, ``(unnamed #1)``, and so on.
@@ -1848,8 +2067,15 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             processors in `accelerate`. Defaults to None, which means the
             default sharding strategy will be used (contiguous shards).
         generator (torch.Generator | np.random.Generator | None, optional): An
-            optional generator to use for shuffling. If None, a new generator
-            will be created with a random seed. Defaults to None.
+            optional stateful sampling stream. Prefer ``seed`` for framework
+            ownership and epoch replay. Each shuffled iteration scopes the
+            current explicit generator state to its rank and worker; the
+            generator continues advancing and ``set_epoch`` does not reset it.
+            Restarted non-persistent workers can repeat their parent state.
+            Fallback sharding requires equal starting states across ranks.
+            If neither
+            input is supplied, seed 42 initializes a private stream.
+            Cannot be combined with ``seed``. Defaults to None.
         batch_loader_kwargs (BatchLoaderConfig | dict | None, optional): An
             optional configuration for using a batch loader. If provided, the
             dataset will be wrapped with a DataLoader to return batches of
@@ -1859,7 +2085,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             expand to several such iterators. Defaults to 4.
         resample_ratios (float | Iterable[float] | dict | None, optional):
             Row-count multiplier configuration. Use one of the four forms
-            described above. In dict form, keys are path strings and values are
+            described above. In dict form, keys are paths/globs and values are
             floats. Group members inherit their group's resolved multiplier and
             round independently. Defaults to None, which uses 1.0 for each
             logical input.
@@ -1875,6 +2101,25 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             system temporary directory. Base files survive epochs; private
             plans are removed after normal exhaustion and retained after an
             interrupted iteration. Inputs must stay immutable while cached.
+        seed (int | None, optional): Base seed for framework-owned dataset
+            sampling. When neither seed nor generator is supplied, sampling
+            uses a default seed of 42. With the default policy, each complete
+            seeded iteration replays its epoch from the beginning; custom
+            policies must separately declare deterministic epoch replay.
+            Reader offload does not reset the sampling stream.
+            Shuffled worker streams are derived independently; fallback uses
+            the same stream for corresponding workers across ranks. An explicit
+            generator uses stateful sampling and cannot be combined with a seed.
+            Worker default RNG and user transforms remain caller-owned.
+            Defaults to None.
+        sampling_strategy (MixtureSamplingStrategyConfig | None, optional):
+            Source scheduling configuration. A fresh worker-local runtime
+            chooses pending admission and active service for each iteration.
+            The framework owns row quotas, readers and successful residency
+            commits. Defaults to live remaining-row admission and initial
+            offload residency jitter.
+            Custom runtime classes require ``shuffle=True``. The config alone
+            is retained by clones and serialized datasets.
 
     Offload supports both shuffle and batching modes. Enabling it changes
     mixture/reservoir delivery order; it does not provide training-checkpoint
@@ -1886,7 +2131,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     to the caller.
 
     Raises:
-        TypeError: If ratios are not numeric.
+        TypeError: If ratios are not numeric or the strategy config is invalid.
         ValueError: If iterable argument lengths do not match ``datasets``;
             dict paths are invalid, unmatched, or not unique leaf input names;
             a group yields an invalid member; or a ratio is non-finite, not
@@ -1907,6 +2152,9 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     These are the items used at runtime.
     """
 
+    sampling_strategy: MixtureSamplingStrategyConfig
+    """Serializable source policy; runtime state belongs to each iterator."""
+
     def __init__(
         self,
         datasets: Iterable[DatasetItemNode],
@@ -1921,6 +2169,9 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         | None = None,
         offload_num_batches: int | None = None,
         offload_dir: str | None = None,
+        *,
+        seed: int | None = None,
+        sampling_strategy: MixtureSamplingStrategyConfig | None = None,
     ):
         # try to make this instance compatible with HF Iterable at class-level
         # or instance-level if class-level MRO change fails
@@ -1947,11 +2198,31 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                 for item in self.logical_dataset_items
             ]
 
-        if generator is None:
-            seed = int(torch.empty((), dtype=torch.int64).random_().item())
-            generator = torch.Generator()
-            generator.manual_seed(seed)
+        if seed is not None and (
+            isinstance(seed, bool)
+            or not isinstance(seed, int)
+            or not 0 <= seed < 2**64
+        ):
+            raise ValueError("seed must be an integer in [0, 2**64).")
+        if seed is not None and generator is not None:
+            raise ValueError("seed and generator cannot be combined.")
+        if seed is None and generator is None:
+            seed = DEFAULT_SAMPLING_SEED
+        self._sampling_seed = seed
+        self._sampling_rank: int | None = 0
+        """Runtime global rank; None selects a common fallback stream.
 
+        The final parent-side Accelerate binding selects the rank before any
+        workers start. Unprepared local datasets use rank zero.
+        """
+        self._sampling_epoch = RawValue("q", 0) if seed is not None else None
+        """Owner's epoch notification shared with its worker copies.
+
+        Only complete mixture iterations read this cell. Ordinary pickle
+        creates an independent cell; actual worker spawn retains its sharing.
+        """
+        if seed is not None:
+            generator = self._make_sampling_generator(0)
         if isinstance(shuffle, bool):
             shuffle = ShuffleConfig(shuffle=shuffle)
 
@@ -1960,6 +2231,19 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         )
         self._generator = generator
         self._shuffle = shuffle
+        if sampling_strategy is None:
+            sampling_strategy = DefaultMixtureSamplingStrategyConfig()
+        if not isinstance(sampling_strategy, MixtureSamplingStrategyConfig):
+            raise TypeError(
+                "sampling_strategy must be a MixtureSamplingStrategyConfig."
+            )
+        if (
+            not shuffle.shuffle
+            and sampling_strategy.class_type
+            is not DefaultMixtureSamplingStrategy
+        ):
+            raise ValueError("Custom sampling_strategy requires shuffle=True.")
+        self.sampling_strategy = sampling_strategy
         if isinstance(batch_loader_kwargs, dict):
             batch_loader_kwargs = BatchLoaderConfig(**batch_loader_kwargs)
         self._batch_loader_kwargs = batch_loader_kwargs
@@ -2030,9 +2314,11 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         self._total_indices_length: list[int] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
-        """Serialize Torch RNG state without multiprocessing shared storage.
+        """Serialize sampling identity, retaining epoch sharing during spawn.
 
-        A ``torch.Generator`` stores its state in a tensor. Under a spawned
+        Managed generators restart from identity at each complete iteration,
+        so their current state is omitted. A legacy ``torch.Generator`` stores
+        its state in a tensor. Under a spawned
         DataLoader worker, Torch's default ``file_descriptor`` IPC strategy
         transports that tensor as shared storage, which is not reliable across
         every supported runtime. Plain bytes preserve the exact RNG sequence
@@ -2040,8 +2326,15 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         """
 
         state = self.__dict__.copy()
+        sampling_epoch = state.get("_sampling_epoch")
+        if sampling_epoch is not None and get_spawning_popen() is None:
+            # RawValue may only cross processes during spawn. Regular pickle
+            # and deepcopy instead receive an independent epoch notification.
+            state["_sampling_epoch"] = sampling_epoch.value
         generator = state.get("_generator")
-        if isinstance(generator, torch.Generator):
+        if state.get("_sampling_seed") is not None:
+            state["_generator"] = None
+        elif isinstance(generator, torch.Generator):
             state["_generator"] = None
             state["_serialized_torch_generator"] = (
                 str(generator.device),
@@ -2050,12 +2343,17 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore a Torch generator serialized by :meth:`__getstate__`."""
+        """Restore sampling identity or an explicit legacy Generator state."""
 
+        state.setdefault(
+            "sampling_strategy", DefaultMixtureSamplingStrategyConfig()
+        )
         serialized_generator = state.pop(
             "_serialized_torch_generator",
             None,
         )
+        if isinstance(state.get("_sampling_epoch"), int):
+            state["_sampling_epoch"] = RawValue("q", state["_sampling_epoch"])
         if serialized_generator is not None:
             device, generator_state = serialized_generator
             generator = torch.Generator(device=device)
@@ -2064,6 +2362,90 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             )
             state["_generator"] = generator
         self.__dict__.update(state)
+        if self._sampling_seed is not None:
+            self._epoch = self._sampling_epoch.value
+            self._generator = self._make_sampling_generator(self._epoch)
+
+    def _make_sampling_generator(
+        self, epoch: int, worker_id: int | None = None
+    ) -> torch.Generator:
+        """Derive a private sampling stream without drawing any default RNG.
+
+        Native shards include global rank; fallback streams deliberately omit
+        it because Accelerate assigns rows after reading the common stream.
+        Corresponding workers use the same identity in fallback mode.
+        """
+        if self._sampling_seed is None:
+            raise RuntimeError("Managed sampling requires an explicit seed.")
+        rank = (
+            str(self._sampling_rank) if self._sampling_rank is not None else ""
+        )
+        identity = (
+            f"robo-orchard-sampling-v1\0{self._sampling_seed}\0{epoch}\0{rank}"
+        ).encode("ascii")
+        if worker_id is not None:
+            identity += f"\0worker\0{worker_id}".encode("ascii")
+        seed = int.from_bytes(
+            hashlib.blake2b(identity, digest_size=8).digest(), "big"
+        ) & (2**63 - 1)
+        return torch.Generator().manual_seed(seed)
+
+    def _bind_sampling(self, rank: int | None) -> DictIterableDataset | None:
+        """Bind the final loader's stream before iteration or worker startup.
+
+        ``None`` selects the common stream required by Accelerate fallback.
+        That wrapper receives an independent owner, including its epoch cell.
+        Reusing that owner in place for native sampling would change an
+        existing loader's stream, so callers must first create a new loader
+        or shard. Explicit generators remain stateful and are copied for a
+        fallback owner so it does not advance another loader's generator.
+        """
+        if self._sampling_seed is None and not self._shuffle.shuffle:
+            return None
+        if self._sampling_rank is None and rank is not None:
+            raise ValueError(
+                "A fallback-scoped dataset cannot be reused as a native "
+                "loader "
+                "without a new owner. Construct the loader with "
+                "robo_orchard_lab.dataset.robot.DataLoader."
+            )
+        owner = copy.copy(self) if rank is None else self
+        if rank is None and self._sampling_seed is None:
+            owner._generator = copy.deepcopy(self._generator)
+        owner._sampling_rank = rank
+        return owner
+
+    def _generator_for_native_clone(
+        self,
+    ) -> torch.Generator | np.random.Generator | None:
+        """Keep fallback-owned explicit streams private during native reuse."""
+        if self._sampling_seed is not None:
+            return None
+        if self._sampling_rank is None:
+            return copy.deepcopy(self._generator)
+        return self._generator
+
+    def set_epoch(self, epoch: int) -> None:
+        """Choose the next complete epoch without resetting active readers.
+
+        Epoch replay applies only when constructed with ``seed``. With an
+        explicit Generator, this records the epoch without reseeding its
+        advancing stream; a repeated epoch does not guarantee sequence replay.
+
+        Call after closing the previous iterator and before starting the next.
+        Repeated notifications do not advance or reseed the active private RNG.
+        Persistent workers observe the shared value on their next iteration.
+        Seeded sampling restarts a whole epoch, not a mid-epoch cursor.
+        """
+        if (
+            isinstance(epoch, bool)
+            or not isinstance(epoch, int)
+            or not 0 <= epoch < 2**63
+        ):
+            raise ValueError("epoch must be an integer in [0, 2**63).")
+        self._epoch = epoch
+        if self._sampling_epoch is not None:
+            self._sampling_epoch.value = epoch
 
     @property
     def batch_loader_kwargs(self) -> BatchLoaderConfig | None:
@@ -2082,14 +2464,18 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         result = DictIterableDataset(
             datasets=sharded_items,
             shuffle=self._shuffle,
-            generator=self._generator,
+            generator=self._generator_for_native_clone(),
             batch_loader_kwargs=self.batch_loader_kwargs,
             max_dataset_concurrency=self._max_dataset_concurrency,
             shard_kwargs=self.shard_kwargs,
             resample_ratios=self._logical_resample_ratios,
             offload_num_batches=self.offload_num_batches,
             offload_dir=self.offload_dir,
+            seed=self._sampling_seed,
+            sampling_strategy=self.sampling_strategy,
         )
+        if result._sampling_seed is not None:
+            result.set_epoch(self._sampling_epoch.value)
         result._offload_batch_size = self._offload_batch_size
         return result
 
@@ -2358,12 +2744,57 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         state = AcceleratorState()
         return max(self.total_iterator_length, state.num_processes + 1)
 
-    def __iter__(self):
-        """Yield a row-weighted mixture and close all materialized datasets.
+    def __iter__(self) -> Iterator[Any]:
+        offsets = getattr(self, "_resume_worker_offsets", None)
+        self._resume_worker_offsets = None
+        worker = torch.utils.data.get_worker_info()
+        worker_id = worker.id if worker else 0
+        context = offsets[worker_id] if offsets else None
+        if context is not None and context.approximate:
+            return self._create_iterator(context)
+        return self.create_iterator(
+            skip_n_items=context.remaining if context is not None else 0
+        )
 
-        Shuffled iteration uses compensated reader-admission and active-yield
-        weights. Ordered iteration keeps the original source order. A completed
-        segment closes after normal EOF and successful owned cleanup before
+    def create_iterator(self, *, skip_n_items: int = 0) -> Iterator[Any]:
+        """Create one worker-local mixture iterator after native yields.
+
+        The skip unit is one sample or one configured dataset-side batch. When
+        no sample reservoir or reader offload is active, the existing mixture
+        and index plans are replayed without reading skipped sample payloads.
+        Other configurations replay and discard outputs. The count applies to
+        this iterator only.
+
+        Args:
+            skip_n_items: Non-negative number of native outputs to skip.
+
+        Returns:
+            An iterator over the remainder of the worker-local mixture.
+
+        Raises:
+            ValueError: If the skip count is not a non-negative integer.
+        """
+        _validate_skip_n_items(skip_n_items)
+        if not skip_n_items:
+            return self._create_iterator(None)
+        # Dataset-side batching still prefetches in its unbatched view.
+        if self.offload_num_batches is not None or _uses_sample_prefetch(
+            self._shuffle, None
+        ):
+            return _replay_skipped_outputs(
+                self._create_iterator(None), skip_n_items
+            )
+        return self._create_iterator(_IterationSkip(skip_n_items))
+
+    def _create_iterator(
+        self, context: _IterationSkip | None
+    ) -> Iterator[Any]:
+        """Yield a strategy-selected mixture and close materialized datasets.
+
+        The default policy balances admitted rows by logical input and shares
+        active service by logical then physical row quotas, compensating for
+        dataset-side batch sizes. Ordered iteration keeps its existing
+        admission and delivery order. A segment reaches EOF and closes before
         its unfinished source can re-enter, including immediate reselection;
         sources need not complete a physical round before entering again.
         Failure or caller abandonment terminates this iteration without
@@ -2372,6 +2803,38 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         Yields:
             Any: One sample or dataset-side batch from an active dataset item.
         """
+        worker = torch.utils.data.get_worker_info()
+        worker_id = worker.id if worker is not None else None
+        if self._sampling_seed is not None:
+            self._epoch = self._sampling_epoch.value
+            self._generator = self._make_sampling_generator(
+                self._epoch, worker_id if self._shuffle.shuffle else None
+            )
+        elif self._shuffle.shuffle:
+            # Scope a caller-supplied stream without drawing default RNG.
+            # Its state continues advancing and is not reset by set_epoch.
+            if isinstance(self._generator, torch.Generator):
+                state = bytes(self._generator.get_state().tolist())
+            elif isinstance(self._generator, np.random.Generator):
+                state = pickle.dumps(
+                    self._generator.bit_generator.state, protocol=4
+                )
+            else:
+                raise ValueError(
+                    "Generator must be either a torch.Generator "
+                    "or a numpy.random.Generator."
+                )
+            identity = (
+                f"robo-orchard-explicit-v1\0{self._sampling_rank}\0{worker_id}"
+            ).encode("ascii") + state
+            scoped_seed = int.from_bytes(
+                hashlib.blake2b(identity, digest_size=8).digest(), "big"
+            ) & (2**63 - 1)
+            if isinstance(self._generator, torch.Generator):
+                self._generator.manual_seed(scoped_seed)
+            else:
+                bit_generator = self._generator.bit_generator
+                bit_generator.state = type(bit_generator)(scoped_seed).state
         cur_dataset_iters: list[tuple[int, Iterator[Any]]] = []
         dataset_indices = list(range(len(self.dataset_items)))
         _ = self.total_iterator_length
@@ -2382,27 +2845,105 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             else 1
         )
         segment_remaining: dict[int, int] = {}
-        with self._iteration_sources() as (
+        with self._iteration_sources(context) as (
             make_iter,
             offload_cursors,
             worker_targets,
         ):
+            targets = tuple(
+                rows // batch_size * batch_size
+                if self.batch_loader_kwargs is not None
+                and self.batch_loader_kwargs.drop_last
+                else rows
+                for rows in worker_targets
+            )
+            # Delivered rows include active residencies that have not yet
+            # reached EOF, unlike the committed offload cursor.
+            remaining_targets = dict(enumerate(targets))
+            logical_indices = [0] * len(targets)
+            for logical_idx, physical_indices in enumerate(
+                self._logical_item_indices
+            ):
+                for idx in physical_indices:
+                    logical_indices[idx] = logical_idx
+            initial_residence_rows = {
+                idx: offload_cursors[idx].next_segment_rows
+                if offload_cursors is not None
+                else target
+                for idx, target in enumerate(targets)
+            }
+            if (
+                self.batch_loader_kwargs is not None
+                and self.batch_loader_kwargs.drop_last
+            ):
+                initial_residence_rows = {
+                    idx: rows // batch_size * batch_size
+                    for idx, rows in initial_residence_rows.items()
+                }
+            view = MixtureSamplingView(
+                pending_ids=tuple(dataset_indices),
+                active_ids=(),
+                logical_indices=tuple(logical_indices),
+                targets=targets,
+                remaining_targets=MappingProxyType(remaining_targets),
+                residence_rows=MappingProxyType(initial_residence_rows),
+                segment_remaining=MappingProxyType(segment_remaining),
+                batch_size=batch_size,
+                logical_names=tuple(
+                    item.name for item in self.logical_dataset_items
+                ),
+                initial_residency_slots=(
+                    self._max_dataset_concurrency
+                    if offload_cursors is not None
+                    and self._shuffle.shuffle
+                    and any(targets)
+                    else 0
+                ),
+            )
+            strategy = None
+            if self._shuffle.shuffle:
+                if not isinstance(
+                    self._generator, (torch.Generator, np.random.Generator)
+                ):
+                    raise ValueError(
+                        "Generator must be either a torch.Generator "
+                        "or a numpy.random.Generator."
+                    )
+                strategy = self.sampling_strategy(
+                    generator=self._generator, view=view
+                )
+                if not isinstance(strategy, MixtureSamplingStrategy):
+                    raise TypeError(
+                        "sampling_strategy must construct a "
+                        "MixtureSamplingStrategy runtime."
+                    )
+            prepare = partial(
+                self._prepare_dataset_for_iter,
+                cur_dataset_iters,
+                dataset_indices,
+                make_iter,
+                segment_remaining,
+                offload_cursors,
+                strategy=strategy,
+            )
             primary_exc: BaseException | None = None
             try:
-                weights = self._prepare_dataset_for_iter(
-                    cur_dataset_iters,
-                    dataset_indices,
-                    make_iter,
-                    worker_targets,
-                    segment_remaining,
-                    offload_cursors,
-                )
+                view = prepare(view=view)
                 while cur_dataset_iters:
-                    selected_idx = (
-                        self._sample_dataset_index(weights)
-                        if self._shuffle.shuffle
-                        else 0
-                    )
+                    selected_idx = 0
+                    if strategy is not None:
+                        selected_id = strategy.choose_active(view)
+                        if (
+                            isinstance(selected_id, bool)
+                            or not isinstance(selected_id, (int, np.integer))
+                            or selected_id not in view.active_ids
+                        ):
+                            raise ValueError(
+                                "sampling_strategy.choose_active must return "
+                                "an active physical item ID, "
+                                f"got {selected_id!r}."
+                            )
+                        selected_idx = view.active_ids.index(selected_id)
                     item_idx, iter_dataset = cur_dataset_iters[selected_idx]
                     remaining = segment_remaining[item_idx]
                     try:
@@ -2414,7 +2955,11 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                         ) from exc
                     unit_rows = min(batch_size, remaining)
                     segment_remaining[item_idx] -= unit_rows
-                    yield item
+                    remaining_targets[item_idx] -= unit_rows
+                    if context is not None and context.remaining:
+                        context.remaining -= 1
+                    else:
+                        yield item
                     if segment_remaining[item_idx] == 0:
                         # Resume the owner through EOF/cleanup before requeue.
                         # Early close after the last yield must not commit.
@@ -2430,29 +2975,20 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                         cur_dataset_iters.pop(selected_idx)
                         del segment_remaining[item_idx]
                         close_iterators_best_effort([iter_dataset])
-                        if (
+                        requeue = (
                             offload_cursors is not None
                             and not offload_cursors[item_idx].exhausted
-                        ):
-                            dataset_indices.append(item_idx)
-                        weights = self._prepare_dataset_for_iter(
-                            cur_dataset_iters,
-                            dataset_indices,
-                            make_iter,
-                            worker_targets,
-                            segment_remaining,
-                            offload_cursors,
                         )
+                        if strategy is not None:
+                            strategy.residency_completed(
+                                item_idx, requeue=requeue
+                            )
+                        if requeue:
+                            dataset_indices.append(item_idx)
+                        view = prepare(view=view)
                     elif segment_remaining[item_idx] < batch_size:
                         # A non-drop short batch is a different selection unit.
-                        weights = self._prepare_dataset_for_iter(
-                            cur_dataset_iters,
-                            dataset_indices,
-                            make_iter,
-                            worker_targets,
-                            segment_remaining,
-                            offload_cursors,
-                        )
+                        view = prepare(view=view)
             except BaseException as exc:
                 primary_exc = exc
                 raise
@@ -2462,28 +2998,14 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                     primary_exc=primary_exc,
                 )
 
-    def _sample_dataset_index(self, weights: np.ndarray) -> int:
-        """Draw a scheduling choice using only this mixture's explicit RNG."""
-        if isinstance(self._generator, np.random.Generator):
-            return int(self._generator.choice(len(weights), p=weights))
-        if isinstance(self._generator, torch.Generator):
-            return int(
-                torch.multinomial(
-                    torch.from_numpy(weights), 1, generator=self._generator
-                ).item()
-            )
-        raise ValueError(
-            "Generator must be either a torch.Generator "
-            "or a numpy.random.Generator."
-        )
-
     def _expand_dataset_item_node(
         self, item_node: DatasetItemNode
     ) -> tuple[DatasetItem[Any], ...]:
         """Expand one logical input node into independently scheduled leaves.
 
         A physical item remains one leaf. A group applies its static shard to
-        every generated member, but otherwise has no runtime representation.
+        every generated member. Its logical membership remains in the mixture's
+        scheduling map, without materializing a separate group reader.
         With offload enabled, count on fresh configs so retained leaves do not
         cache selection indices; otherwise keep the normal counting path.
         """
@@ -2510,6 +3032,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         *,
         resample_ratio: float,
         expected_rows: int,
+        skip_context: _IterationSkip | None = None,
+        lazy_reader: _LazyItemReader | None = None,
     ) -> Iterator[Any]:
         """Iterate one materialized item and close its resources.
 
@@ -2525,6 +3049,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
             resample_ratio (float): Validated ratio forwarded to the child
                 iterable.
             expected_rows (int): Logical rows derived from item metadata.
+            skip_context: Shared historical-output count, if recovering.
+            lazy_reader: Deferred selected view for index-only recovery.
 
         Yields:
             Any: Samples or dataset-side batches from the child iterable.
@@ -2538,9 +3064,12 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         dataset_iter: Iterator[Any] | None = None
         primary_exc: BaseException | None = None
         try:
-            dataset_with_indices = data_item.create_dataset(
-                shard_config=self.shard_kwargs
-            )
+            if lazy_reader is not None:
+                dataset_with_indices = DatasetWithIndices(lazy_reader)
+            else:
+                dataset_with_indices = data_item.create_dataset(
+                    shard_config=self.shard_kwargs
+                )
             dataset = dataset_with_indices.dataset
             iterable_dataset = dataset_with_indices.to_iterable_dataset(
                 shuffle=self._shuffle,
@@ -2549,6 +3078,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                 batch_loader_kwargs=self.batch_loader_kwargs,
                 resample_ratio=resample_ratio,
             )
+            iterable_dataset._parent_skip_context = skip_context
             _validate_dataset_item_rows(
                 iterable_dataset.total_iterator_length, expected_rows
             )
@@ -2582,6 +3112,7 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
     @contextmanager
     def _iteration_sources(
         self,
+        skip_context: _IterationSkip | None = None,
     ) -> Iterator[
         tuple[
             Callable[[int], Iterator[Any] | None],
@@ -2653,15 +3184,32 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
 
         def make_iter(index: int) -> Iterator[Any] | None:
             data_item = self.dataset_items[index]
-            if offload_cursors is None:
+            cursor = (
+                offload_cursors[index] if offload_cursors is not None else None
+            )
+            if cursor is not None and cursor.exhausted:
+                return None
+            reader = None
+            if skip_context is not None and skip_context.approximate:
+                open_view = (
+                    partial(cursor._open_base, data_item, self.shard_kwargs)
+                    if cursor is not None
+                    else partial(
+                        _fresh_config(data_item).create_dataset,
+                        self.shard_kwargs,
+                    )
+                )
+                reader = _LazyItemReader(
+                    open_view, self._get_item_row_num(index)
+                )
+            if cursor is None:
                 return self._iter_dataset_item(
                     data_item,
                     resample_ratio=self._resample_ratios[index],
                     expected_rows=targets[index],
+                    skip_context=skip_context,
+                    lazy_reader=reader,
                 )
-            cursor = offload_cursors[index]
-            if cursor.exhausted:
-                return None
             return cursor.iter_segment(
                 data_item,
                 shard_kwargs=self.shard_kwargs,
@@ -2670,6 +3218,8 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                 batch_loader_kwargs=self.batch_loader_kwargs,
                 resample_ratio=self._resample_ratios[index],
                 expected_rows=targets[index],
+                skip_context=skip_context,
+                lazy_reader=reader,
             )
 
         yield make_iter, offload_cursors, worker_targets
@@ -2681,35 +3231,22 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
         cur_dataset_iters: list[tuple[int, Iterator[Any]]],
         remaining_dataset_indices: list[int],
         make_iter: Callable[[int], Iterator[Any] | None],
-        worker_targets: list[int],
         segment_remaining: dict[int, int],
         offload_cursors: dict[int, _OffloadCursor] | None,
-    ) -> np.ndarray:
-        """Admit lazy residences with target/output-length compensation.
+        *,
+        view: MixtureSamplingView,
+        strategy: MixtureSamplingStrategy | None,
+    ) -> MixtureSamplingView:
+        """Fill resident slots and expose only read-only scheduling metadata.
 
-        ``T`` is the fixed worker-local effective epoch output-row quota after
-        selection (including splits), process/worker sharding and resampling.
-        Inner drop-last excludes its final incomplete batch from ``T``, never
-        from the raw cursor/index plan. ``B`` is the next residence's actual
-        output rows, including tail merging. ``u`` is the next yield's rows:
-        one sample, a full inner batch, or its non-dropped short tail.
-
-        Admission uses ``T/B`` because one entry produces ``B`` rows; active
-        selection uses ``T/u`` because one service draw produces ``u`` rows.
-        The two divisions compensate different selection units. An unfinished
-        source becomes eligible again only after its previous reader closes;
-        it can then win admission even while other sources remain pending.
-
-        In a non-exhausting closed-cycle model with fixed targets, residence
-        lengths and positive yield-size cycles, these paired weights have
-        stationary row shares ``T/sum(T)``. An initially empty pool, finite
-        quotas, exhaustion and changing tails do not satisfy that model, so
-        individual prefixes need not match those shares. Without offload,
-        ``B=T`` gives uniform admission and no short-window mixing guarantee.
-
-        Mutates the active/pending lists and iteration-local output counters.
-        Zero-output streams exhaust normally, preserving initialization checks
-        and cleanup errors. Readers open only when advanced.
+        The framework owns pending/active membership, effective output quotas,
+        and segment accounting. A shuffled strategy chooses pending IDs;
+        ordered iteration takes the first pending item without scheduling RNG.
+        Only positive-output admissions in the first shuffled offload fill
+        may request a raw first-segment budget. That request is validated and
+        applied before allocation or lazy reader construction. Zero-output
+        residencies retain lazy validation, EOF and owned cleanup. Admission
+        metadata refreshes at pool/tail changes; per-yield counters stay live.
         """
         assert self._total_indices_length is not None
         batch = self.batch_loader_kwargs
@@ -2722,46 +3259,79 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                 else rows
             )
 
-        targets = [output_rows(rows) for rows in worker_targets]
+        residence_rows = {
+            idx: output_rows(
+                offload_cursors[idx].next_segment_rows
+                if offload_cursors is not None
+                else view.targets[idx]
+            )
+            for idx in remaining_dataset_indices
+        }
+        view = replace(
+            view,
+            residence_rows=MappingProxyType(residence_rows),
+        )
         while (
             len(cur_dataset_iters) < self._max_dataset_concurrency
             and remaining_dataset_indices
         ):
-            residence_rows = [
-                output_rows(
-                    offload_cursors[idx].next_segment_rows
-                    if offload_cursors is not None
-                    else worker_targets[idx]
+            if strategy is not None:
+                view = replace(
+                    view,
+                    pending_ids=tuple(remaining_dataset_indices),
+                    active_ids=tuple(idx for idx, _ in cur_dataset_iters),
                 )
-                for idx in remaining_dataset_indices
-            ]
-            # Zero output has no sampling weight, but must still run the
-            # original lazy initialization/EOF validation before discarding it.
-            if self._shuffle.shuffle and all(residence_rows):
-                admission = np.array(
-                    [
-                        targets[idx] / rows
-                        for idx, rows in zip(
-                            remaining_dataset_indices,
-                            residence_rows,
-                            strict=True,
-                        )
-                    ],
-                    dtype=np.float64,
-                )
-                selected = self._sample_dataset_index(
-                    admission / admission.sum()
-                )
+                selected_id = strategy.choose_admission(view)
+                if (
+                    isinstance(selected_id, bool)
+                    or not isinstance(selected_id, (int, np.integer))
+                    or selected_id not in view.pending_ids
+                ):
+                    raise ValueError(
+                        "sampling_strategy.choose_admission must return "
+                        "a pending physical item ID, "
+                        f"got {selected_id!r}."
+                    )
+                selected = view.pending_ids.index(selected_id)
             else:
-                selected = (
-                    residence_rows.index(0)
-                    if self._shuffle.shuffle and 0 in residence_rows
-                    else 0
-                )
+                selected = 0
             idx = remaining_dataset_indices.pop(selected)
-            rows = residence_rows[selected]
+            rows = residence_rows[idx]
             if self._total_indices_length[idx] <= 0:
                 continue
+            if (
+                strategy is not None
+                and view.initial_residency_slots
+                and offload_cursors is not None
+                and rows > 0
+                and not offload_cursors[idx].exhausted
+            ):
+                cursor = offload_cursors[idx]
+                base_rows = cursor.next_segment_rows
+                initial_rows = strategy.initial_residency_rows(
+                    idx, rows=base_rows, batch_size=batch_size
+                )
+                if (
+                    isinstance(initial_rows, bool)
+                    or not isinstance(initial_rows, (int, np.integer))
+                    or not 0 < initial_rows <= base_rows
+                    or (
+                        initial_rows != base_rows
+                        and (
+                            base_rows < batch_size
+                            or initial_rows % batch_size != 0
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "sampling_strategy.initial_residency_rows must "
+                        "retain the original raw budget or return a positive "
+                        "smaller whole-batch budget."
+                    )
+                if initial_rows != base_rows:
+                    cursor.initial_segment_rows = int(initial_rows)
+                rows = output_rows(cursor.next_segment_rows)
+                residence_rows[idx] = rows
             dataset_iter = make_iter(idx)
             if dataset_iter is None:
                 continue
@@ -2782,27 +3352,64 @@ class DictIterableDataset(TorchIterableDataset, IterableDatasetMixin):
                     )
                     raise
                 close_iterators_best_effort([dataset_iter])
+                if strategy is not None:
+                    strategy.residency_completed(idx, requeue=False)
                 continue
             cur_dataset_iters.append((idx, dataset_iter))
             segment_remaining[idx] = rows
-        weights = np.array(
-            [
-                targets[idx] / min(batch_size, segment_remaining[idx])
-                for idx, _ in cur_dataset_iters
-            ],
-            dtype=np.float64,
+        return replace(
+            view,
+            pending_ids=tuple(remaining_dataset_indices),
+            active_ids=tuple(idx for idx, _ in cur_dataset_iters),
+            initial_residency_slots=0,
         )
-        if len(weights):
-            weights /= weights.sum()
-        return weights
+
+
+class _LazyItemReader(TorchDataset):
+    """Resolve selected-view positions only when payload reading starts.
+
+    Metadata counting and index sampling can run with this owner unopened.
+    The surrounding item/segment generator closes the physical reader.
+    ``open_view`` uses the existing source selection or offload cache owner.
+    ``rows`` comes from the mixture's cached selected/sharded row count.
+    """
+
+    def __init__(self, open_view: Callable[[], DatasetWithIndices], rows: int):
+        self._open_view = open_view
+        self.rows = rows
+        self._view: DatasetWithIndices | None = None
+
+    def __len__(self):
+        return self.rows
+
+    @property
+    def view(self) -> DatasetWithIndices:
+        if self._view is None:
+            self._view = self._open_view()
+            _validate_dataset_item_rows(len(self._view), self.rows)
+        return self._view
+
+    def __getitem__(self, index):
+        return self.view[index]
+
+    def __getitems__(self, indices):
+        view = self.view
+        if hasattr(view.dataset, "__getitems__"):
+            return view.__getitems__(indices)
+        return (view[index] for index in indices)
+
+    def close(self):
+        if self._view is not None:
+            close_iterators_best_effort([self._view.dataset])
+            self._view = None
 
 
 @dataclass(slots=True)
 class _OffloadCursor:
     """Read finite segments of one item in one worker/mixture iteration.
 
-    Construction and ``iter_segment`` calls are lazy: only advancing the
-    returned generator opens a reader and prepares the full logical plan.
+    Construction and ``iter_segment`` calls are lazy. Advancing prepares the
+    logical plan; index recovery defers payload opening until its first read.
     Between segments this owner retains only paths, scalars and the reservoir
     RNG. Readers, tables and prefetch buffers belong to the segment generator.
     Shared base files outlive this cursor; the mixture owns private-directory
@@ -2817,6 +3424,8 @@ class _OffloadCursor:
     cursor: int = 0
     initialized: bool = False
     prefetch_generator: torch.Generator | np.random.Generator | None = None
+    initial_segment_rows: int | None = None
+    """Owner-validated raw first budget; later segments use the normal cap."""
 
     @property
     def exhausted(self) -> bool:
@@ -2826,6 +3435,8 @@ class _OffloadCursor:
     @property
     def next_segment_rows(self) -> int:
         """Predict raw residency rows without opening or advancing."""
+        if self.cursor == 0 and self.initial_segment_rows is not None:
+            return self.initial_segment_rows
         remaining = self.total_rows - self.cursor
         rows = min(self.segment_rows, remaining)
         if remaining - rows < self.segment_rows:
@@ -2842,6 +3453,8 @@ class _OffloadCursor:
         batch_loader_kwargs: BatchLoaderConfig | None,
         resample_ratio: float,
         expected_rows: int,
+        skip_context: _IterationSkip | None = None,
+        lazy_reader: _LazyItemReader | None = None,
     ) -> Iterator[Any]:
         """Read the next segment and commit only after EOF and cleanup.
 
@@ -2849,7 +3462,8 @@ class _OffloadCursor:
         worker-local index stream through the existing iterable preparation
         path. Reload opens only the raw reader; stored row anchors already
         include selection, sharding and sampling. Non-final segments contain
-        whole batches, with a short remainder merged into the last segment.
+        whole batches. An explicitly shortened first segment never merges its
+        remainder back; later segments retain the original cap/tail merge.
 
         This generator owns its reader and child iterator. Normal exhaustion
         closes both before advancing the cursor. Early close, read failure or
@@ -2866,6 +3480,8 @@ class _OffloadCursor:
                 and collation policy, or sample-level reading when ``None``.
             resample_ratio (float): Original logical row multiplier.
             expected_rows (int): Global item target before worker allocation.
+            skip_context: Shared historical-output count, if recovering.
+            lazy_reader: Deferred selected view for index-only recovery.
 
         Yields:
             Any: Samples or dataset-side batches from this finite segment.
@@ -2879,7 +3495,12 @@ class _OffloadCursor:
         primary_exc: BaseException | None = None
         try:
             if not self.initialized:
-                dataset_with_indices = self._open_base(data_item, shard_kwargs)
+                if lazy_reader is not None:
+                    dataset_with_indices = DatasetWithIndices(lazy_reader)
+                else:
+                    dataset_with_indices = self._open_base(
+                        data_item, shard_kwargs
+                    )
                 dataset = dataset_with_indices.dataset
                 iterable_dataset = dataset_with_indices.to_iterable_dataset(
                     shuffle=shuffle,
@@ -2906,19 +3527,27 @@ class _OffloadCursor:
                 self.initialized = True
             else:
                 # Stored indices already contain original selected row anchors.
-                dataset = _fresh_config(data_item)._create_dataset()
-                iterable_dataset = IterableWithLenDataset(
-                    dataset=dataset,
-                    indices=IndiceTable([]),
-                    shuffle=shuffle,
-                    batch_loader_kwargs=batch_loader_kwargs,
+                # With a lazy reader they address its selected view instead.
+                dataset = (
+                    lazy_reader
+                    if lazy_reader is not None
+                    else _fresh_config(data_item)._create_dataset()
                 )
             end = self.cursor + self.next_segment_rows
             plan = IndiceTable(self.plan_path)
             segment = plan.take(slice(self.cursor, end))
-            dataset_iter = iterable_dataset._iter_prepared_indices(
-                segment, self.prefetch_generator
+            prepared = IterableWithLenDataset(
+                dataset=dataset,
+                indices=segment,
+                generator=self.prefetch_generator,
+                batch_loader_kwargs=batch_loader_kwargs,
             )
+            # The stored plan already owns sharding, shuffle and resampling.
+            # Only sample prefetch and optional batching remain to be applied.
+            prepared._prepared_indices = True
+            prepared._shuffle_config = shuffle
+            prepared._parent_skip_context = skip_context
+            dataset_iter = iter(prepared)
             batch_size = (
                 batch_loader_kwargs.batch_size
                 if batch_loader_kwargs is not None
@@ -3252,16 +3881,16 @@ def _resolve_named_resample_ratios(
     dataset_items: list[DatasetItemNode],
     resample_ratios: dict[str, float],
 ) -> list[float]:
-    """Resolve path-prefix rules into the existing per-item ratio sequence.
+    """Resolve exact, glob and prefix rules into per-logical-item ratios.
 
-    The temporary trie validates that dataset item names are unique leaves and
-    propagates the deepest matching rule to each leaf. It is discarded before
-    iteration, so sharding and DataLoader cloning continue to use the resolved
-    list of ratios.
+    A temporary trie validates unique leaf names and propagates plain prefix
+    rules. Full-name glob matches override prefixes; exact names override
+    globs. Every rule must match an existing name, even if overridden. The
+    resolved numeric list keeps physical scheduling and sharding unchanged.
 
     Args:
         dataset_items: Items whose names define the leaf set.
-        resample_ratios: Positive row multipliers keyed by logical paths.
+        resample_ratios: Positive multipliers keyed by logical paths or globs.
 
     Returns:
         One normalized ratio per item, in ``dataset_items`` order.
@@ -3272,12 +3901,14 @@ def _resolve_named_resample_ratios(
             match an item, or a ratio is not finite and positive.
     """
     root = _ResamplePathNode()
+    item_paths: list[tuple[str, ...]] = []
     for item_index, item in enumerate(dataset_items):
         item_name = item.name
         path_segments = _split_resample_path(
             item_name,
             name=f"dataset_items[{item_index}].name",
         )
+        item_paths.append(path_segments)
         node = root
         for segment in path_segments:
             if node.item_index is not None:
@@ -3303,7 +3934,36 @@ def _resolve_named_resample_ratios(
             )
         node.item_index = item_index
 
+    glob_rules: list[tuple[str, float, set[int]]] = []
     for rule_name, ratio in resample_ratios.items():
+        if isinstance(rule_name, str) and any(
+            char in rule_name for char in "*?["
+        ):
+            pattern = tuple(rule_name.split("/"))
+            if any(
+                not segment or ("**" in segment and segment != "**")
+                for segment in pattern
+            ):
+                raise ValueError(
+                    "resample_ratios glob must have nonempty segments and "
+                    "use ** only as a complete segment: "
+                    f"{rule_name!r}."
+                )
+            normalized_ratio = _normalize_resample_ratio(
+                ratio, name=f"resample_ratios[{rule_name!r}]"
+            )
+            matches = {
+                index
+                for index, item_path in enumerate(item_paths)
+                if _match_resample_glob(pattern, item_path)
+            }
+            if not matches:
+                raise ValueError(
+                    "resample_ratios key does not match any dataset item "
+                    f"name: {rule_name!r}."
+                )
+            glob_rules.append((rule_name, normalized_ratio, matches))
+            continue
         path_segments = _split_resample_path(
             rule_name,
             name="resample_ratios key",
@@ -3343,7 +4003,47 @@ def _resolve_named_resample_ratios(
         return has_item
 
     resolve_node(root, inherited_ratio=None)
+    for item_index, item_path in enumerate(item_paths):
+        item_name = "/".join(item_path)
+        if item_name in resample_ratios:
+            continue
+        matching_rules = [
+            (rule_name, ratio)
+            for rule_name, ratio, matches in glob_rules
+            if item_index in matches
+        ]
+        if not matching_rules:
+            continue
+        if len({ratio for _, ratio in matching_rules}) > 1:
+            raise ValueError(
+                "Conflicting resample_ratios glob rules for logical item "
+                f"{item_name!r}: {matching_rules!r}. Use an exact name "
+                "to override the conflicting rules."
+            )
+        ratio_values[item_index] = matching_rules[0][1]
     return ratio_values
+
+
+def _match_resample_glob(
+    pattern: tuple[str, ...], item_path: tuple[str, ...]
+) -> bool:
+    """Match a logical path with segment-local wildcards and recursive **."""
+    positions = {0}
+    for segment in pattern:
+        if segment == "**":
+            positions = {
+                end
+                for begin in positions
+                for end in range(begin, len(item_path) + 1)
+            }
+        else:
+            positions = {
+                position + 1
+                for position in positions
+                if position < len(item_path)
+                and fnmatchcase(item_path[position], segment)
+            }
+    return len(item_path) in positions
 
 
 def _split_resample_path(value: Any, *, name: str) -> tuple[str, ...]:

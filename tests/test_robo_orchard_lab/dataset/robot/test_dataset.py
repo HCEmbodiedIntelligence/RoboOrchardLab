@@ -13,18 +13,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
+import hashlib
 import importlib.util
+import json
 import os
+import pickle
 import random
 import string
 import tempfile
+from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Generator, Iterable
 
 import datasets as hg_datasets
+import fsspec
+import numpy as np
 import pytest
 import torch
-from sqlalchemy import select
+from sqlalchemy import event, null, select
 from sqlalchemy.orm import Session
 
 from robo_orchard_lab.dataset.datatypes import (
@@ -39,9 +46,11 @@ from robo_orchard_lab.dataset.robot.dataset import (
     RODatasetItemGroup,
     ROMultiRowDataset,
     get_row_num_from_dataset_info,
+    resolve_dataset_paths,
 )
 from robo_orchard_lab.dataset.robot.dataset_db_engine import (
     create_engine,
+    create_tables,
     get_local_db_url,
     need_upgrade,
 )
@@ -56,6 +65,10 @@ from robo_orchard_lab.dataset.robot.merge import (
     create_merged_dataset,
     merge_datasets,
 )
+from robo_orchard_lab.dataset.robot.metadata_schema import (
+    MetadataSchemaError,
+    ROInstructionContent,
+)
 from robo_orchard_lab.dataset.robot.packaging import (
     ComposedEpisodePackagingTransform,
     DataFrame,
@@ -66,9 +79,11 @@ from robo_orchard_lab.dataset.robot.packaging import (
     EpisodePackagingTransform,
     IdentityEpisodePackagingTransform,
     InstructionData,
+    InstructionTimestampError,
     RobotData,
     RobotDescriptionFormat,
     TaskData,
+    validate_instruction_episode_timestamps,
 )
 from robo_orchard_lab.dataset.robot.re_packing import repack_dataset
 from robo_orchard_lab.dataset.robot.row_sampler import (
@@ -2130,6 +2145,64 @@ def example_some_empty_meta_dataset_path(
 
 
 class TestMergeDataset:
+    def test_merge_mixed_versions_preserves_raw_legacy_identity(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        raw = {
+            "schema_id": "robo_orchard.instruction_content",
+            "schema_version": "1.0",
+            "descriptions": [" Z ", "A", " Z "],
+            "subtasks": [
+                {
+                    "frame_index_begin": 8,
+                    "frame_index_end": 10,
+                    "descriptions": [],
+                },
+                {
+                    "frame_index_begin": 1,
+                    "frame_index_end": 3,
+                    "descriptions": [" b ", "a"],
+                },
+            ],
+        }
+        modern = ROInstructionContent(descriptions=["new"]).to_json_dict()
+        writer = DatasetPackaging(
+            _TimestampEpisode.features, database_driver="sqlite"
+        )
+        writer.packaging(
+            [
+                _TimestampEpisode([(None, None, raw)]),
+                _TimestampEpisode([(2**53 + 9, 2**53 + 9, modern)]),
+            ],
+            str(tmp_path / "source"),
+        )
+        cache = tmp_path / "merge"
+        cache.mkdir()
+        with RODataset(str(tmp_path / "source")) as source:
+            with create_merged_dataset(
+                [source, source], cache_dir=str(cache)
+            ) as merged:
+                assert len(merged) == 4
+                assert list(merged.index_dataset["episode_index"]) == [
+                    0,
+                    1,
+                    2,
+                    3,
+                ]
+                assert list(merged.index_dataset["instruction_index"]) == [
+                    0,
+                    1,
+                    0,
+                    1,
+                ]
+                old = merged.get_meta(Instruction, 0)
+                assert old.json_content == raw
+                assert old.md5.hex() == "e2da3b864f36ff1031639a75c23fa539"
+                assert merged.get_meta(Instruction, 1).json_content == modern
+                assert merged.index_dataset[0]["timestamp_min"] is None
+                assert merged.index_dataset[2]["timestamp_min"] is None
+
     @pytest.mark.parametrize("cache_source_mappings_in_memory", [True, False])
     def test_create_merged_dataset_remaps_source_local_previous_links(
         self,
@@ -2430,9 +2503,8 @@ def test_packaging_cleans_a_same_parent_workspace(
     assert target_path.is_dir()
     assert not Path(paths.workspace_dir).exists()
     assert Path(paths.workspace_dir).parent == target_path.parent
-    # filelock 3.29 removes the lock inode after release; the public
-    # contract is the stable lock path and its cache directory, not inode
-    # persistence after the writer exits.
+    # The shared coordination owner reclaims its inode after protected work.
+    assert not Path(paths.coordination_lock_path).exists()
     assert Path(paths.coordination_lock_path).parent.is_dir()
     assert not list(target_path.parent.rglob("*.incomplete_info.lock"))
 
@@ -2468,7 +2540,7 @@ def test_packaging_checks_workspace_only_after_target_lock(
 
     monkeypatch.setattr(
         writer_module,
-        "_create_coordination_lock",
+        "ReclaimingFileLock",
         lambda lock_path: _ReleasedWriterLock(),
     )
     episode = DummyEpisodePackaging(gen_frame_num=1)
@@ -2517,10 +2589,14 @@ def test_packaging_force_overwrite_retires_reserved_workspace(
     assert not Path(paths.workspace_dir).exists()
 
 
-def test_rodataset_item_group_lazily_generates_single_path_items() -> None:
+def test_rodataset_item_group_lazily_generates_single_path_items(
+    tmp_path,
+) -> None:
+    for name in ("part-a", "part-b"):
+        (tmp_path / name).mkdir()
     group = RODatasetItemGroup(
         name="training/robotwin",
-        dataset_path=["/datasets/part-a", "/datasets/part-b"],
+        dataset_path=[str(tmp_path / "part-a"), str(tmp_path / "part-b")],
         storage_options={"anon": False},
         meta_index2meta=True,
         reader_init_kwargs={},
@@ -2529,11 +2605,923 @@ def test_rodataset_item_group_lazily_generates_single_path_items() -> None:
     items = list(group.iter_dataset_items())
 
     assert [item.dataset_path for item in items] == [
-        "/datasets/part-a",
-        "/datasets/part-b",
+        str(tmp_path / "part-a"),
+        str(tmp_path / "part-b"),
     ]
     assert all(isinstance(item, RODatasetItem) for item in items)
     assert all(item.name is None for item in items)
     assert all(item.num_shards == 1 and item.shard_id == 0 for item in items)
     assert all(item.storage_options == {"anon": False} for item in items)
     assert all(item.meta_index2meta is True for item in items)
+
+
+class TestRODatasetPhysicalCount:
+    @pytest.mark.parametrize("rows", [0, 7])
+    def test_metadata_count_does_not_construct_reader(self, tmp_path, rows):
+        hg_datasets.DatasetInfo(
+            splits={
+                "train": asdict(
+                    hg_datasets.SplitInfo("train", num_examples=rows)
+                )
+            }
+        ).write_to_directory(str(tmp_path))
+
+        class MetadataReader(RODataset):
+            def __init__(self, dataset_path, **kwargs):
+                raise AssertionError("Metadata count constructed a reader")
+
+        assert (
+            RODatasetItem(
+                class_type=MetadataReader, dataset_path=str(tmp_path)
+            ).get_dataset_row_num()
+            == rows
+        )
+
+    @pytest.mark.parametrize("fail_count", [False, True])
+    def test_missing_splits_closes_selected_reader(self, tmp_path, fail_count):
+        root = tmp_path / "dataset"
+        episode = DummyEpisodePackaging(gen_frame_num=2)
+        DatasetPackaging(episode.features, database_driver="sqlite").packaging(
+            [episode], root, fail_fast=True
+        )
+        info = hg_datasets.DatasetInfo.from_directory(str(root))
+        info.splits = None
+        info.write_to_directory(str(root))
+        opened = []
+        closed = []
+        marker = object()
+
+        class SelectedReader(RODataset):
+            def __init__(self, dataset_path, *, marker, **kwargs):
+                opened.append((dataset_path, marker, kwargs))
+                super().__init__(dataset_path, **kwargs)
+
+            def __len__(self):
+                if fail_count:
+                    raise RuntimeError("injected count failure")
+                return super().__len__()
+
+            def close(self):
+                super().close()
+                closed.append(self)
+
+        item = RODatasetItem(
+            class_type=SelectedReader,
+            dataset_path=str(root),
+            storage_options={},
+            meta_index2meta=True,
+            reader_init_kwargs={"marker": marker},
+        )
+        if fail_count:
+            with pytest.raises(RuntimeError, match="injected count failure"):
+                item.get_dataset_row_num()
+        else:
+            assert item.get_dataset_row_num() == 2
+        assert opened == [
+            (
+                str(root),
+                marker,
+                {
+                    "storage_options": {},
+                    "meta_index2meta": True,
+                },
+            )
+        ]
+        assert len(closed) == 1
+        assert closed[0]._db_resource.closed
+
+    @pytest.mark.parametrize("malformed", [False, True])
+    def test_invalid_metadata_does_not_fallback(self, tmp_path, malformed):
+        if malformed:
+            (tmp_path / "dataset_info.json").write_text("{broken json")
+
+        class ForbiddenReader(RODataset):
+            def __init__(self, dataset_path, **kwargs):
+                raise AssertionError("Invalid metadata opened a reader")
+
+        expected = json.JSONDecodeError if malformed else FileNotFoundError
+        with pytest.raises(expected):
+            RODatasetItem(
+                class_type=ForbiddenReader, dataset_path=str(tmp_path)
+            ).get_dataset_row_num()
+
+    def test_selected_contract_owns_group_counts_and_options(self, tmp_path):
+        from robo_orchard_lab.dataset.robot.dataset_ex import ShardConfig
+
+        calls = []
+        for name in ("parent", "part"):
+            (tmp_path / name).mkdir()
+
+        class SelectedReader(RODataset):
+            def __init__(self, dataset_path, **kwargs):
+                raise AssertionError("Fast count opened a reader")
+
+            @classmethod
+            def get_dataset_row_num(cls, dataset_path, **kwargs):
+                calls.append((dataset_path, kwargs))
+                return 6 if Path(dataset_path).name == "parent" else 2
+
+        group = RODatasetItemGroup(
+            class_type=SelectedReader,
+            dataset_path=[str(tmp_path / "parent"), str(tmp_path / "part")],
+            storage_options={"anon": False},
+            reader_init_kwargs={"marker": "selected"},
+            num_shards=2,
+            shard_id=1,
+        )
+        leaves = list(group.iter_dataset_items())
+        assert [leaf.get_dataset_row_num() for leaf in leaves] == [6, 2]
+        assert all(leaf.num_shards == 1 for leaf in leaves)
+        assert group.get_dataset_row_num() == 8
+        assert group.get_sharded_row_num(ShardConfig()) == 4
+        assert calls
+        assert all(
+            kwargs
+            == {
+                "storage_options": {"anon": False},
+                "meta_index2meta": False,
+                "marker": "selected",
+            }
+            for _, kwargs in calls
+        )
+
+    def test_remote_metadata_forwards_storage_options(
+        self, tmp_path, monkeypatch
+    ):
+        from fsspec.implementations.memory import MemoryFileSystem
+
+        root = "/physical-count-" + tmp_path.name
+        fs = fsspec.filesystem("memory")
+        info = hg_datasets.DatasetInfo(
+            splits={
+                "train": asdict(
+                    hg_datasets.SplitInfo("train", num_examples=9)
+                ),
+            }
+        )
+        with fs.open(root + "/dataset_info.json", "w") as stream:
+            json.dump(asdict(info), stream)
+        seen_options = []
+        original_open = MemoryFileSystem._open
+
+        def record_open(self, *args, **kwargs):
+            seen_options.append(self.storage_options)
+            return original_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryFileSystem, "_open", record_open)
+        try:
+            assert (
+                RODataset.get_dataset_row_num(
+                    "memory://" + root,
+                    storage_options={"count_marker": "selected"},
+                )
+                == 9
+            )
+            assert seen_options
+            assert all(
+                options.get("count_marker") == "selected"
+                for options in seen_options
+            )
+        finally:
+            fs.rm(root, recursive=True)
+
+
+class TestResolveDatasetPaths:
+    def test_allowed_order_duplicates_and_local_uri_forms(
+        self, tmp_path, monkeypatch
+    ):
+        for name in ("part-a", "part-b", "job_records"):
+            (tmp_path / name).mkdir()
+        (tmp_path / "unrelated.txt").write_text("not a directory")
+        monkeypatch.chdir(tmp_path)
+        assert resolve_dataset_paths(
+            ["*", "missing-explicit"],
+            allowed_paths=[
+                "part-b",
+                (tmp_path / "part-a").as_uri(),
+                str(tmp_path / "part-b"),
+            ],
+        ) == tuple(str(tmp_path / name) for name in ("part-b", "part-a"))
+
+        assert resolve_dataset_paths(
+            ["part-a", (tmp_path / "part-a").as_uri(), "part-b"],
+            allowed_paths=[
+                (tmp_path / "part-b").as_uri(),
+                "part-a",
+                str(tmp_path / "part-a"),
+            ],
+        ) == tuple(
+            str(tmp_path / name) for name in ("part-b", "part-a", "part-a")
+        )
+
+    def test_selection_errors_and_duplicates(self, tmp_path):
+        root = tmp_path / "part-a"
+        root.mkdir()
+        file = tmp_path / "part-file"
+        file.write_text("file")
+        assert resolve_dataset_paths([str(root), str(root)]) == (
+            str(root),
+            str(root),
+        )
+        with pytest.raises(NotADirectoryError):
+            resolve_dataset_paths(str(tmp_path / "part-*"))
+        with pytest.raises(NotADirectoryError):
+            resolve_dataset_paths(str(file), allowed_paths=[str(file)])
+        with pytest.raises(ValueError, match="no matches in allowed_paths"):
+            resolve_dataset_paths(str(file), allowed_paths=[])
+        with pytest.raises(ValueError, match="glob matched no directories"):
+            resolve_dataset_paths(str(tmp_path / "absent-*"), allowed_paths=[])
+        with pytest.raises(ValueError, match="duplicate root"):
+            resolve_dataset_paths(
+                [str(root), str(tmp_path / "part-?")],
+                allowed_paths=[str(root)],
+            )
+        for paths in ("", [], [str(root), ""]):
+            with pytest.raises(ValueError, match="must not be empty"):
+                resolve_dataset_paths(paths)
+
+    def test_memory_uri_allowlist_normalization(self, tmp_path):
+        fs = fsspec.filesystem("memory")
+        prefix = f"/{tmp_path.name}/resolver"
+        for name in ("part-a", "part-b"):
+            fs.makedirs(f"{prefix}/{name}", exist_ok=True)
+        with fs.open(f"{prefix}/unrelated", "wb") as file:
+            file.write(b"file")
+        assert resolve_dataset_paths(
+            f"memory://{prefix}/*",
+            allowed_paths=[
+                f"memory://{prefix}/part-b",
+                fs.unstrip_protocol(f"{prefix}/part-a"),
+                f"memory://{prefix}/part-b",
+            ],
+            storage_options={"skip_instance_cache": True},
+        ) == tuple(
+            fs.unstrip_protocol(f"{prefix}/{name}")
+            for name in ("part-b", "part-a")
+        )
+
+
+class TestRODatasetItemGroupDiscovery:
+    def test_config_validation_does_not_discover_paths(self, monkeypatch):
+        def unexpected_io(*args, **kwargs):
+            raise AssertionError("config validation performed filesystem I/O")
+
+        monkeypatch.setattr(fsspec.core, "url_to_fs", unexpected_io)
+        group = RODatasetItemGroup(dataset_path=["relative/part-*", "other"])
+        validated = RODatasetItemGroup.model_validate(group.to_dict())
+        restored = RODatasetItemGroup.from_str(group.to_str())
+        assert (
+            validated.dataset_path
+            == restored.dataset_path
+            == group.dataset_path
+        )
+        with pytest.raises(ValueError, match="cannot override"):
+            RODatasetItemGroup(
+                dataset_path="relative/part-*",
+                reader_init_kwargs={"dataset_path": "other"},
+            )
+        with pytest.raises(AssertionError, match="filesystem I/O"):
+            list(restored.iter_dataset_items())
+
+    def test_single_directory_and_relative_current_directory(
+        self, tmp_path, monkeypatch
+    ):
+        root = tmp_path / "source"
+        (root / "nested").mkdir(parents=True)
+        monkeypatch.chdir(tmp_path)
+        group = RODatasetItemGroup(dataset_path="source")
+        assert [item.dataset_path for item in group.iter_dataset_items()] == [
+            str(root)
+        ]
+
+    def test_discovery_reflects_later_changes(self, tmp_path):
+        (tmp_path / "part-a").mkdir()
+        group = RODatasetItemGroup(dataset_path=str(tmp_path / "part-*"))
+        assert [item.dataset_path for item in group.iter_dataset_items()] == [
+            str(tmp_path / "part-a")
+        ]
+        (tmp_path / "part-b").mkdir()
+        assert [item.dataset_path for item in group.iter_dataset_items()] == [
+            str(tmp_path / "part-a"),
+            str(tmp_path / "part-b"),
+        ]
+
+    def test_mixed_glob_patterns_keep_declared_order_and_sort_each_result(
+        self, tmp_path, monkeypatch
+    ):
+        for name in ("part-b", "part-a", "first", "nested/deep-0"):
+            (tmp_path / name).mkdir(parents=True)
+        monkeypatch.chdir(tmp_path)
+        group = RODatasetItemGroup(
+            dataset_path=["first", "part-[ab]", "**/deep-?"],
+        )
+        assert [item.dataset_path for item in group.iter_dataset_items()] == [
+            str(tmp_path / name)
+            for name in ("first", "part-a", "part-b", "nested/deep-0")
+        ]
+
+    @pytest.mark.parametrize(
+        "path_kind", ["missing", "file", "empty-glob", "glob-file"]
+    )
+    def test_discovery_rejects_missing_or_non_directory_selections(
+        self, tmp_path, monkeypatch, path_kind
+    ):
+        (tmp_path / "file.arrow").write_bytes(b"not a dataset directory")
+        monkeypatch.chdir(tmp_path)
+        path, exception = {
+            "missing": ("missing", FileNotFoundError),
+            "file": ("file.arrow", NotADirectoryError),
+            "empty-glob": ("missing-*", ValueError),
+            "glob-file": ("*.arrow", NotADirectoryError),
+        }[path_kind]
+        with pytest.raises(exception):
+            list(RODatasetItemGroup(dataset_path=path).iter_dataset_items())
+
+    def test_glob_overlap_fails_but_explicit_duplicates_remain(self, tmp_path):
+        root = tmp_path / "part-a"
+        root.mkdir()
+        explicit = RODatasetItemGroup(dataset_path=[str(root), str(root)])
+        assert [
+            item.dataset_path for item in explicit.iter_dataset_items()
+        ] == [str(root), str(root)]
+        with pytest.raises(ValueError, match="duplicate root"):
+            list(
+                RODatasetItemGroup(
+                    dataset_path=[str(root), str(tmp_path / "part-*")]
+                ).iter_dataset_items()
+            )
+
+    def test_uri_uses_its_filesystem_and_storage_options(
+        self, tmp_path, monkeypatch
+    ):
+        fs = fsspec.filesystem("memory")
+        prefix = f"/{tmp_path.name}/ro-group"
+        fs.makedirs(f"{prefix}/part-b", exist_ok=True)
+        fs.makedirs(f"{prefix}/part-a", exist_ok=True)
+        real_url_to_fs = fsspec.core.url_to_fs
+        options = []
+
+        def track_options(path, **kwargs):
+            options.append(kwargs)
+            return real_url_to_fs(path, **kwargs)
+
+        monkeypatch.setattr(fsspec.core, "url_to_fs", track_options)
+        group = RODatasetItemGroup(
+            dataset_path=f"memory://{prefix}/part-*",
+            storage_options={"skip_instance_cache": True},
+        )
+        assert [item.dataset_path for item in group.iter_dataset_items()] == [
+            fs.unstrip_protocol(f"{prefix}/part-{suffix}")
+            for suffix in ("a", "b")
+        ]
+        assert options == [{"skip_instance_cache": True}]
+
+
+class _TimestampEpisode(EpisodePackaging):
+    features = hg_datasets.Features({"value": hg_datasets.Value("int64")})
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def generate_episode_meta(self):
+        return EpisodeMeta(episode=EpisodeData())
+
+    def generate_frames(self):
+        for offset, (minimum, maximum, content) in enumerate(self.rows):
+            yield DataFrame(
+                features={"value": offset},
+                timestamp_ns_min=minimum,
+                timestamp_ns_max=maximum,
+                instruction=InstructionData(
+                    "legacy"
+                    if content.get("schema_version") == "1.0"
+                    else "goal",
+                    content,
+                )
+                if content is not None
+                else None,
+            )
+
+
+@pytest.fixture
+def historical_instruction_dataset(tmp_path):
+    from robo_orchard_lab.dataset.robot.columns import (
+        PreservedIndexColumnsKeys,
+    )
+
+    contents = [
+        None,
+        [],
+        "caption",
+        17,
+        True,
+        ["one", {"value": 2}],
+        {"schema_id": "robo_orchard.instruction_content"},
+        {"schema_version": "1.1"},
+        {
+            "schema_id": "robo_orchard.instruction_content",
+            "schema_version": "9.9",
+        },
+        {"schema_id": "foreign.schema", "schema_version": "1.1"},
+        {
+            "schema_id": "robo_orchard.instruction_content",
+            "schema_version": "1.0",
+            "subtasks": [{}],
+        },
+        {
+            "schema_id": "robo_orchard.instruction_content",
+            "schema_version": "1.1",
+            "subtasks": [
+                {"timestamp_ns": 2**53 + 9, "descriptions": ["old point"]}
+            ],
+        },
+        {
+            "schema_id": "robo_orchard.instruction_content",
+            "schema_version": "1.1",
+            "descriptions": [" z ", "a", "a"],
+        },
+    ]
+    target = tmp_path / "historical"
+    frames = hg_datasets.Dataset.from_list(
+        [
+            {
+                **dict.fromkeys(PreservedIndexColumnsKeys),
+                "index": i,
+                "episode_index": 37,
+                "frame_index": i,
+                "instruction_index": i if i < len(contents) else 999,
+                "value": i,
+            }
+            for i in range(len(contents) + 1)
+        ],
+        features=hg_datasets.Features(
+            {
+                key: hg_datasets.Value("int64")
+                for key in (*PreservedIndexColumnsKeys, "value")
+            }
+        ),
+    )
+    frames.save_to_disk(str(target))
+    digests = [
+        hashlib.md5(
+            (
+                f"raw-{i}"
+                + (json.dumps(value, sort_keys=True) if value else "")
+            ).encode()
+        ).digest()
+        for i, value in enumerate(contents)
+    ]
+    engine = create_engine(
+        get_local_db_url(
+            db_path=str(target / "meta_db.sqlite"), drivername="sqlite"
+        )
+    )
+    create_tables(engine)
+    with engine.begin() as connection:
+        connection.execute(
+            Instruction.__table__.insert(),
+            [
+                {
+                    "index": i,
+                    "name": f"raw-{i}",
+                    "json_content": value,
+                    "md5": digests[i],
+                }
+                for i, value in enumerate(contents)
+            ],
+        )
+        connection.execute(
+            Episode.__table__.insert().values(
+                index=37, frame_num=len(frames), dataset_begin_index=0
+            )
+        )
+        connection.execute(
+            Instruction.__table__.update()
+            .where(Instruction.index == 0)
+            .values(json_content=null())
+        )
+    engine.dispose()
+    return target, frames, contents, digests
+
+
+@pytest.mark.parametrize("entrypoint", ["path", "from_dataset"])
+def test_historical_json_reads_hashes_and_queries_are_raw(
+    historical_instruction_dataset, monkeypatch, entrypoint
+):
+    target, frames, contents, digests = historical_instruction_dataset
+    before = deepcopy(contents)
+
+    def no_business_validation(*args, **kwargs):
+        pytest.fail("raw read/hash/query invoked formatting or an index scan")
+
+    monkeypatch.setattr(
+        Instruction, "normalize_content", no_business_validation
+    )
+    monkeypatch.setattr(Instruction, "update_md5", no_business_validation)
+    monkeypatch.setattr(hg_datasets.Dataset, "iter", no_business_validation)
+    if entrypoint == "path":
+        reader = RODataset(str(target))
+    else:
+        engine = create_engine(
+            get_local_db_url(
+                db_path=str(target / "meta_db.sqlite"), drivername="sqlite"
+            )
+        )
+        reader = RODataset.from_dataset(frames, engine)
+    with reader:
+        assert len(reader) == len(contents) + 1
+        assert reader.get_meta(Instruction, 999) is None
+        assert reader.index_dataset.data.column(
+            "timestamp_min"
+        ).to_pylist() == [None] * len(reader)
+        for i, value in enumerate(contents):
+            item = reader.get_meta(Instruction, i)
+            assert item.json_content == value
+            assert item.calculate_md5() == item.md5 == digests[i]
+        with Session(reader.db_engine) as session:
+            for i, value in enumerate(contents):
+                item = Instruction.query_by_content_with_md5(
+                    session, f"raw-{i}", value
+                )
+                assert item.index == i and item.json_content == value
+                assert item not in session.dirty
+                assert item.md5 == digests[i]
+            session.commit()
+    with RODataset(str(target)) as reopened:
+        assert [
+            reopened.get_meta(Instruction, i).json_content
+            for i in range(len(contents))
+        ] == before
+        assert [
+            reopened.get_meta(Instruction, i).md5 for i in range(len(contents))
+        ] == digests
+
+
+def test_merge_preserves_arbitrary_historical_json_and_source_md5(
+    historical_instruction_dataset, tmp_path, monkeypatch
+):
+    target, _, contents, digests = historical_instruction_dataset
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+
+    def no_formatting(*args, **kwargs):
+        pytest.fail("raw merge clone invoked instruction formatting")
+
+    monkeypatch.setattr(Instruction, "normalize_content", no_formatting)
+    cache = tmp_path / "merged"
+    cache.mkdir()
+    with RODataset(str(target)) as original:
+        source = original.select(list(range(len(contents))))
+        with create_merged_dataset(
+            [source, source], cache_dir=str(cache)
+        ) as merged:
+            assert len(merged) == 2 * len(source)
+            for i, value in enumerate(contents):
+                item = merged.get_meta(Instruction, i)
+                assert item.json_content == value
+                assert item.md5 == item.calculate_md5() == digests[i]
+        for i, value in enumerate(contents):
+            assert source.get_meta(Instruction, i).json_content == value
+            assert source.get_meta(Instruction, i).md5 == digests[i]
+
+
+class TestInstructionEpisodeTimestamps:
+    @pytest.mark.parametrize(
+        "invalid", [None, True, 1.0, "1", 2**63, -(2**63) - 1]
+    )
+    @pytest.mark.parametrize("field", [0, 1])
+    @pytest.mark.parametrize("position", ["prefix", "current", "suffix"])
+    def test_raw_invalid_rows_are_hard_errors(
+        self, tmp_path, monkeypatch, invalid, field, position
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        new = ROInstructionContent().to_json_dict()
+        bad = [10, 10]
+        bad[field] = invalid
+        if position == "prefix":
+            rows = [(*bad, None), (11, 11, new)]
+        elif position == "current":
+            rows = [(10, 10, None), (*bad, new)]
+        else:
+            rows = [(10, 10, new), (*bad, None)]
+        writer = DatasetPackaging(
+            _TimestampEpisode.features,
+            database_driver="sqlite",
+            check_timestamp=False,
+        )
+        target = tmp_path / "rejected"
+        with pytest.raises(Exception) as info:
+            writer.packaging(
+                [_TimestampEpisode(rows)],
+                str(target),
+                writer_batch_size=1,
+                fail_fast=False,
+            )
+        # HF may wrap the hard error; preserve its originating diagnostic.
+        causes = []
+        error = info.value
+        while error is not None:
+            causes.append(str(error))
+            error = error.__cause__
+        diagnostic = " ".join(causes)
+        # An overflow before a late association can be rejected by Arrow while
+        # consuming the pure-legacy prefix. All reached 1.1 rows use our error.
+        if position != "prefix" or invalid not in (2**63, -(2**63) - 1):
+            assert "Episode 0 frame" in diagnostic
+            assert "timestamp" in diagnostic
+        assert not target.exists()
+        assert not list(tmp_path.glob(".rejected*"))
+
+    @pytest.mark.parametrize(
+        "old_prefix",
+        [None, ROInstructionContent(schema_version="1.0").to_json_dict()],
+    )
+    @pytest.mark.parametrize("check_timestamp", [False, True])
+    def test_reverse_range_late_trigger_and_valid_prefix(
+        self, tmp_path, monkeypatch, old_prefix, check_timestamp
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        new = ROInstructionContent().to_json_dict()
+        writer = DatasetPackaging(
+            _TimestampEpisode.features,
+            database_driver="sqlite",
+            check_timestamp=check_timestamp,
+        )
+        # The 1.1 trigger is actually reached with both best-effort flags off.
+        with pytest.raises(
+            ValueError, match="Episode 0 frame 1.*timestamp_min"
+        ):
+            writer.packaging(
+                [_TimestampEpisode([(10, 10, old_prefix), (12, 11, new)])],
+                str(tmp_path / "bad"),
+            )
+        target = tmp_path / "valid"
+        writer.packaging(
+            [
+                _TimestampEpisode(
+                    [(np.int64(10), np.int64(10), old_prefix), (11, 11, new)]
+                )
+            ],
+            str(target),
+        )
+        with RODataset(str(target)) as dataset:
+            assert dataset.frame_dataset[0]["timestamp_min"] == 10
+            assert len(dataset) == 2
+
+    def test_late_new_instruction_checks_legacy_and_unassociated_prefix(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        old = ROInstructionContent(schema_version="1.0").to_json_dict()
+        new = ROInstructionContent().to_json_dict()
+        episode = _TimestampEpisode(
+            [(None, None, old), (20, 20, None), (21, 21, new)]
+        )
+        with pytest.raises(
+            ValueError, match="Episode 0 frame 0.*timestamp_min"
+        ):
+            DatasetPackaging(
+                _TimestampEpisode.features,
+                database_driver="sqlite",
+                check_timestamp=False,
+            ).packaging(
+                [episode],
+                str(tmp_path / "bad_prefix"),
+                fail_fast=False,
+                writer_batch_size=1,
+            )
+        assert not (tmp_path / "bad_prefix").exists()
+
+    @pytest.mark.parametrize("mode", ["frame", "time", "text", "empty"])
+    @pytest.mark.parametrize("old_first", [False, True])
+    def test_mixed_episodes_reset_and_decreasing_origins(
+        self, tmp_path, monkeypatch, mode, old_first
+    ):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        kwargs = {"descriptions": ["target"]}
+        if mode == "frame":
+            kwargs.update(
+                subtask_type="frame",
+                subtasks=[
+                    {
+                        "frame_index_begin": 0,
+                        "frame_index_end": 2,
+                        "descriptions": ["x"],
+                    }
+                ],
+            )
+        elif mode == "time":
+            kwargs.update(
+                subtask_type="time",
+                subtasks=[
+                    {
+                        "timestamp_ns_begin": 99,
+                        "timestamp_ns_end": 102,
+                        "descriptions": ["x"],
+                    }
+                ],
+            )
+        elif mode == "empty":
+            kwargs.update(subtasks=[], subtask_type="time")
+        new = ROInstructionContent(**kwargs).to_json_dict()
+        old = ROInstructionContent(schema_version="1.0").to_json_dict()
+        legacy = _TimestampEpisode([(None, None, old)])
+        modern = _TimestampEpisode([(100, 100, new), (101, 101, None)])
+        episodes = [legacy, modern] if old_first else [modern, legacy]
+        episodes.append(_TimestampEpisode([(-10, -10, new)]))
+        writer = DatasetPackaging(
+            _TimestampEpisode.features, database_driver="sqlite"
+        )
+        target = tmp_path / "mixed"
+        writer.packaging(
+            episodes, str(target), writer_batch_size=1, fail_fast=False
+        )
+        with RODataset(str(target)) as dataset:
+            assert len(dataset) == 4
+            assert dataset.frame_dataset[-1]["timestamp_min"] == -10
+        # A later call reusing the same writer must not inherit activation.
+        writer.packaging(
+            [_TimestampEpisode([(None, None, old)])], str(tmp_path / "again")
+        )
+        # Every 1.1 shape activates mandatory row times.
+        with pytest.raises(ValueError, match="Episode 0 frame 0"):
+            writer.packaging(
+                [_TimestampEpisode([(None, None, new)])],
+                str(tmp_path / "missing"),
+            )
+
+    def test_writer_canonical_cache_and_sql_dedup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+        first = ROInstructionContent(descriptions=["a", "z"]).to_json_dict()
+        variant = {**first, "descriptions": [" z ", "a", "a"]}
+        target = tmp_path / "dedup"
+        DatasetPackaging(
+            _TimestampEpisode.features, database_driver="sqlite"
+        ).packaging(
+            [
+                _TimestampEpisode([(1, 1, first), (2, 2, variant)]),
+                _TimestampEpisode([(0, 0, variant)]),
+            ],
+            str(target),
+        )
+        with RODataset(str(target)) as dataset:
+            assert list(dataset.index_dataset["instruction_index"]) == [
+                0,
+                0,
+                0,
+            ]
+            assert dataset.get_meta(Instruction, 0).json_content == first
+
+
+def test_instruction_timestamp_iterator_is_lightweight_and_pickleable(
+    monkeypatch,
+):
+    content = ROInstructionContent().to_json_dict()
+
+    def no_schema_work(*args, **kwargs):
+        raise AssertionError(
+            "the raw timestamp guard must not normalize schemas"
+        )
+
+    monkeypatch.setattr(Instruction, "normalize_content", no_schema_work)
+    valid = DataFrame(
+        features={},
+        instruction=InstructionData("goal", content),
+        timestamp_ns_min=np.int64(10),
+        timestamp_ns_max=np.int64(10),
+    )
+    assert list(
+        validate_instruction_episode_timestamps([valid], episode_index=7)
+    ) == [valid]
+    assert type(valid.timestamp_ns_min) is int
+    bad_prefix = DataFrame(features={})
+    with pytest.raises(
+        InstructionTimestampError, match="Episode 7 frame 0"
+    ) as error:
+        list(
+            validate_instruction_episode_timestamps(
+                [bad_prefix, valid], episode_index=7
+            )
+        )
+    restored = pickle.loads(pickle.dumps(error.value))
+    assert type(restored) is InstructionTimestampError
+    assert str(restored) == str(error.value)
+
+
+def test_writer_raw_resolution_memo_variants_mutation_and_db_hits(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+    import robo_orchard_lab.dataset.robot.packaging._writer as writer_module
+
+    calls = []
+    selects = []
+    metrics = []
+    normalize = Instruction.normalize_content
+    create = writer_module.create_engine
+
+    def counted(content):
+        calls.append(True)
+        return normalize(content)
+
+    def create_counted(*args, **kwargs):
+        engine = create(*args, **kwargs)
+
+        def count_sql(
+            connection, cursor, statement, parameters, context, executemany
+        ):
+            if (
+                statement.lstrip().lower().startswith("select")
+                and "from instruction" in statement.lower()
+            ):
+                selects.append(True)
+
+        event.listen(engine, "before_cursor_execute", count_sql)
+        return engine
+
+    monkeypatch.setattr(
+        Instruction, "normalize_content", staticmethod(counted)
+    )
+    monkeypatch.setattr(writer_module, "create_engine", create_counted)
+    raw_a = ROInstructionContent(descriptions=["a", "z"]).to_json_dict()
+    raw_a["descriptions"] = [" a ", "z", "a"]
+    raw_b = ROInstructionContent(descriptions=["a", "z"]).to_json_dict()
+    a, b = InstructionData("goal", raw_a), InstructionData("goal", raw_b)
+
+    class MemoEpisode(_TimestampEpisode):
+        def __init__(self, second=False):
+            self.second = second
+
+        def generate_frames(self):
+            sequence = [a, a] if self.second else [a, a, b, b, b, b, b, b]
+            for offset, instruction in enumerate(sequence):
+                if not self.second and offset == 4:
+                    b.json_content["descriptions"].append("other")
+                if not self.second and offset == 6:
+                    b.name = "another"
+                if not self.second and offset == 7:
+                    b.json_content["schema_version"] = "1.0"
+                before = len(calls), len(selects)
+                yield DataFrame(
+                    features={"value": offset},
+                    instruction=instruction,
+                    timestamp_ns_min=offset,
+                    timestamp_ns_max=offset,
+                )
+                metrics.append(
+                    (len(calls) - before[0], len(selects) - before[1])
+                )
+
+    target = tmp_path / "memo"
+    DatasetPackaging(
+        _TimestampEpisode.features, database_driver="sqlite"
+    ).packaging(
+        [MemoEpisode(), MemoEpisode(True)],
+        str(target),
+        writer_batch_size=1,
+        fail_fast=True,
+    )
+    assert [sql for _, sql in metrics] == [1, 0, 1, 0, 1, 0, 1, 1, 1, 0]
+    assert [metrics[i][0] for i in (1, 3, 5, 9)] == [0, 0, 0, 0]
+    with RODataset(str(target)) as dataset:
+        assert list(dataset.index_dataset["instruction_index"]) == [
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            2,
+            3,
+            0,
+            0,
+        ]
+        for row in dataset.iterate_meta(Instruction):
+            assert row.md5 == row.calculate_md5()
+
+
+def test_writer_raw_memo_does_not_fold_invalid_tuple_into_list(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "locks"))
+    valid = ROInstructionContent(extras={"items": [1]}).to_json_dict()
+    invalid = deepcopy(valid)
+    invalid["extras"]["items"] = (1,)
+
+    class RawEpisode(_TimestampEpisode):
+        def generate_frames(self):
+            for payload in (valid, invalid):
+                yield DataFrame(
+                    features={"value": 1},
+                    instruction=InstructionData("same", payload),
+                    timestamp_ns_min=10,
+                    timestamp_ns_max=10,
+                )
+
+    target = tmp_path / "invalid_tuple"
+    with pytest.raises(MetadataSchemaError):
+        DatasetPackaging(
+            _TimestampEpisode.features, database_driver="sqlite"
+        ).packaging(
+            [RawEpisode([])], str(target), fail_fast=True, writer_batch_size=1
+        )
+    assert not target.exists()

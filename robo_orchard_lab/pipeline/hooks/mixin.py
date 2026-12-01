@@ -16,7 +16,7 @@
 from __future__ import annotations
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import (
     Any,
     Callable,
@@ -82,8 +82,8 @@ class MicroStepProgressState:
     """Progress for dataloader-batch micro steps in trainer loops.
 
     The top-level ``step_id`` and ``global_step_id`` fields in
-    ``PipelineHookArgs`` are optimizer-step counters. This state carries the
-    batch-level counters used by ``on_step`` and ``on_batch`` events when
+    ``PipelineHookArgs`` count completed accumulation windows. This state
+    carries the batch-level counters used by ``on_step`` and ``on_batch`` when
     gradient accumulation is enabled.
     """
 
@@ -94,7 +94,7 @@ class MicroStepProgressState:
     index_in_optimizer_step: int = 0
     """Number of micro steps accumulated in the current optimizer window."""
     last_optimizer_step_size: int = 0
-    """Number of micro steps used by the last committed optimizer step."""
+    """Number of micro steps in the last completed accumulation window."""
 
 
 @dataclass
@@ -103,16 +103,16 @@ class PipelineHookArgs:
 
     Hook handlers use this object to inspect trainer-owned runtime objects and
     the current progress snapshot. ``step_id`` and ``global_step_id`` are
-    committed optimizer-step counters; hooks that need dataloader-batch
+    completed-window counters; hooks that need dataloader-batch
     progress should read ``micro_step`` when it is provided by a trainer loop.
     """
 
     accelerator: Accelerator
     epoch_id: int = 0
     step_id: int = 0
-    """Current optimizer-step id within the epoch."""
+    """Current completed-window id within the epoch."""
     global_step_id: int = 0
-    """Current global optimizer-step id."""
+    """Current global completed-window id."""
     micro_step: Optional[MicroStepProgressState] = None
     """Current micro-step progress, when created by a trainer loop."""
     is_optimizer_step_boundary: bool = True
@@ -143,6 +143,7 @@ class PipelineHookArgs:
     is already failing. The original exception is re-raised by the context
     manager.
     """
+<<<<<<< HEAD
     reduced_backward_loss: Optional[torch.Tensor] = None
     """The detached backward loss reduced across processes, if applicable.
 
@@ -152,6 +153,44 @@ class PipelineHookArgs:
     model-output loss entries, which may include auxiliary or diagnostic
     losses.
     """
+=======
+    _defer_epoch_checkpoint: Callable[[Callable[[], None]], None] | None = (
+        field(default=None, repr=False, compare=False)
+    )
+    """Trainer-owned epoch save queue; copied with the event context."""
+    _trainer_dataloader: Optional[Iterable] = field(
+        default=None, repr=False, compare=False
+    )
+    """Trainer-owned loader for checkpointing, independent of hook edits."""
+
+    def __init__(
+        self,
+        accelerator: Accelerator,
+        epoch_id: int = 0,
+        step_id: int = 0,
+        global_step_id: int = 0,
+        micro_step: Optional[MicroStepProgressState] = None,
+        is_optimizer_step_boundary: bool = True,
+        is_optimizer_step_committed: bool = False,
+        max_epoch: Optional[int] = None,
+        max_step: Optional[int] = None,
+        start_epoch: int = 0,
+        start_step: int = 0,
+        dataloader: Optional[Iterable] = None,
+        model: Optional[torch.nn.Module] = None,
+        optimizer: Optional[AcceleratedOptimizer] = None,
+        lr_scheduler: Optional[AcceleratedScheduler] = None,
+        batch: Optional[Any] = None,
+        model_outputs: Optional[ModelOutput] = None,
+        exception: BaseException | None = None,
+        reduced_backward_loss: Optional[torch.Tensor] = None,
+        _defer_epoch_checkpoint: (
+            Callable[[Callable[[], None]], None] | None
+        ) = None,
+        _trainer_dataloader: Optional[Iterable] = None,
+    ) -> None:
+        """Construct hook arguments while discarding retired loss input.
+>>>>>>> c2e558a297b611c2fe43e12ccbe034416e25e599
 
     @property
     def reduce_loss(self) -> Optional[torch.Tensor]:
@@ -162,6 +201,7 @@ class PipelineHookArgs:
             was computed for the current micro step.
         """
 
+<<<<<<< HEAD
         warnings.warn(
             "PipelineHookArgs.reduce_loss is deprecated and read-only; "
             "use PipelineHookArgs.reduced_backward_loss instead.",
@@ -169,6 +209,48 @@ class PipelineHookArgs:
             stacklevel=2,
         )
         return self.reduced_backward_loss
+=======
+        del reduced_backward_loss
+        self.accelerator = accelerator
+        self.epoch_id = epoch_id
+        self.step_id = step_id
+        self.global_step_id = global_step_id
+        self.micro_step = micro_step
+        self.is_optimizer_step_boundary = is_optimizer_step_boundary
+        self.is_optimizer_step_committed = is_optimizer_step_committed
+        self.max_epoch = max_epoch
+        self.max_step = max_step
+        self.start_epoch = start_epoch
+        self.start_step = start_step
+        self.dataloader = dataloader
+        self.model = model
+        self.optimizer = optimizer
+        self.lr_scheduler = lr_scheduler
+        self.batch = batch
+        self.model_outputs = model_outputs
+        self.exception = exception
+        self._defer_epoch_checkpoint = _defer_epoch_checkpoint
+        self._trainer_dataloader = _trainer_dataloader
+
+    @property
+    def _checkpoint_dataloader(self) -> Optional[Iterable]:
+        """Use the trainer loader or the public loader for standalone use."""
+        if self._trainer_dataloader is not None:
+            return self._trainer_dataloader
+        return self.dataloader
+
+    @property
+    def reduced_backward_loss(self) -> NoReturn:
+        """Raise for the retired constructor-only loss input."""
+
+        _raise_unavailable_backward_loss_access()
+
+    @property
+    def reduce_loss(self) -> NoReturn:
+        """Raise for the retired ``reduce_loss`` compatibility alias."""
+
+        _raise_unavailable_backward_loss_access()
+>>>>>>> c2e558a297b611c2fe43e12ccbe034416e25e599
 
     def copy_with_updates(self, **kwargs) -> PipelineHookArgs:
         """Create a copy of the current instance with updated attributes.

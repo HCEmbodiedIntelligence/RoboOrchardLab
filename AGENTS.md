@@ -68,8 +68,9 @@ Local agent asset index lives in `.agents/README.md`.
   semantics, `RODatasetItem` reader options, or stored-schema versus runtime
   value contracts:
   `.agents/references/rodataset-reader-materialization-guideline.md`
-- `DictIterableDataset` offload, finite reader residency, prefetch teardown,
-  prepared DataLoader worker cleanup, or lifecycle/memory evidence:
+- `DictIterableDataset` logical sampling, epoch ordering, offload, finite reader
+  residency, prefetch teardown, prepared DataLoader worker cleanup, or
+  lifecycle/memory evidence:
   `.agents/references/iterable-dataset-lifecycle-guideline.md`
 - Experimental MCAP export, `Dict2Mcap`, `Dataset2Mcap`,
   `FoxgloveMcapWriter`, `FoxgloveEncoder`, `StampedMessage` topic maps,
@@ -94,6 +95,9 @@ Local agent asset index lives in `.agents/README.md`.
   drafting scaffold is helpful
 - Architecture review, layering, abstraction seams, or public API surface design:
   `.agents/references/architecture-review-guideline.md`
+- Responsibility, concept, state ownership, or call-chain convergence
+  (including requests to simplify these boundaries):
+  `.agents/skills/codereview/architecture-review/SKILL.md`
 - License header requirements and template: `.agents/references/license-header-guideline.md`
 - Test creation, updates, or validation: `.agents/instructions/test.instructions.md`
 - Validation scope and developer workflow decisions: `.agents/instructions/workflow.instructions.md`
