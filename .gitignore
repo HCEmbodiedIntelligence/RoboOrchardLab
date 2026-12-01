@@ -1,3 +1,8 @@
+hc_assets/
+hc_io_suit/
+RLinf
+workspace/
+projects/holobrain/own_test/
 ##log
 test_logs_worker_master.log
 
