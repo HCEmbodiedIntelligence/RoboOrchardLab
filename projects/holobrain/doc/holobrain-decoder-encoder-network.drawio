@@ -1,6 +1,6 @@
 <mxfile host="65bd71144e">
     <diagram name="1 总览" id="page1">
-        <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
+        <mxGraphModel dx="1487" dy="992" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
             <root>
                 <mxCell id="0"/>
                 <mxCell id="1" parent="0"/>
@@ -67,7 +67,7 @@
         </mxGraphModel>
     </diagram>
     <diagram name="2 RobotStateEncoder" id="page2">
-        <mxGraphModel grid="1" page="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
+        <mxGraphModel dx="2537" dy="877" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
             <root>
                 <mxCell id="0"/>
                 <mxCell id="1" parent="0"/>
@@ -157,7 +157,7 @@
         </mxGraphModel>
     </diagram>
     <diagram name="3 ActionDecoder 单次网络" id="page3">
-        <mxGraphModel dx="790" dy="716" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
+        <mxGraphModel dx="3117" dy="1077" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
             <root>
                 <mxCell id="0"/>
                 <mxCell id="1" parent="0"/>
@@ -311,77 +311,77 @@
         </mxGraphModel>
     </diagram>
     <diagram name="4 训练与推理" id="page4">
-        <mxGraphModel dx="1600" dy="1100" grid="1" gridSize="10" page="1" pageScale="1" pageWidth="1700" pageHeight="1700">
+        <mxGraphModel dx="3209" dy="1109" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1700" pageHeight="1700" math="0" shadow="0">
             <root>
                 <mxCell id="0"/>
                 <mxCell id="1" parent="0"/>
-                <mxCell id="title" value="&lt;b&gt;4 训练与推理&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="40" y="25" width="1450" height="60" as="geometry"/>
+                <mxCell id="title" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" value="&lt;b&gt;4 训练与推理&lt;/b&gt;" vertex="1">
+                    <mxGeometry height="60" width="1450" x="40" y="25" as="geometry"/>
                 </mxCell>
-                <mxCell id="sub" value="train()/eval() 决定分支；共用第 3 页网络；Qwen 默认训练扩为 4B、推理去噪 10 步" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="40" y="95" width="1450" height="55" as="geometry"/>
+                <mxCell id="sub" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" value="train()/eval() 决定分支；共用第 3 页网络；Qwen 默认训练扩为 4B、推理去噪 10 步" vertex="1">
+                    <mxGeometry height="55" width="1450" x="40" y="95" as="geometry"/>
                 </mxCell>
-                <mxCell id="tr0" value="&lt;b&gt;训练输入&lt;/b&gt;&lt;br&gt;历史状态+条件特征&lt;br&gt;未来真值 [B,P,J,S]" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="40" y="220" width="210" height="90" as="geometry"/>
+                <mxCell id="tr0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;spacing=7;" value="&lt;b&gt;训练输入&lt;/b&gt;&lt;br&gt;历史状态+条件特征&lt;br&gt;未来真值 [B,P,J,S]" vertex="1">
+                    <mxGeometry height="90" width="210" x="40" y="220" as="geometry"/>
                 </mxCell>
-                <mxCell id="tr1" value="&lt;b&gt;归一化 + 复制&lt;/b&gt;&lt;br&gt;4 个并行样本&lt;br&gt;有效批量 B′=4B" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="320" y="220" width="210" height="90" as="geometry"/>
+                <mxCell id="tr1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" value="&lt;b&gt;归一化 + 复制&lt;/b&gt;&lt;br&gt;4 个并行样本&lt;br&gt;有效批量 B′=4B" vertex="1">
+                    <mxGeometry height="90" width="210" x="320" y="220" as="geometry"/>
                 </mxCell>
-                <mxCell id="tr2" value="&lt;b&gt;随机时间步 t&lt;/b&gt;&lt;br&gt;DDPM 1000 步中抽取&lt;br&gt;真值 + 噪声" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="600" y="220" width="210" height="90" as="geometry"/>
+                <mxCell id="tr2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" value="&lt;b&gt;随机时间步 t&lt;/b&gt;&lt;br&gt;DDPM 1000 步中抽取&lt;br&gt;真值 + 噪声" vertex="1">
+                    <mxGeometry height="90" width="210" x="600" y="220" as="geometry"/>
                 </mxCell>
-                <mxCell id="tr3" value="&lt;b&gt;forward_layers 一次&lt;/b&gt;&lt;br&gt;pred [B′,P,J,S]" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="880" y="220" width="210" height="90" as="geometry"/>
+                <mxCell id="tr3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;spacing=7;" value="&lt;b&gt;forward_layers 一次&lt;/b&gt;&lt;br&gt;pred [B′,P,J,S]" vertex="1">
+                    <mxGeometry height="90" width="210" x="880" y="220" as="geometry"/>
                 </mxCell>
-                <mxCell id="tr4" value="&lt;b&gt;返回并计算 loss&lt;/b&gt;&lt;br&gt;pred / target / t&lt;br&gt;角度、位置、姿态" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="1160" y="220" width="210" height="90" as="geometry"/>
+                <mxCell id="tr4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" value="&lt;b&gt;返回并计算 loss&lt;/b&gt;&lt;br&gt;pred / target / t&lt;br&gt;角度、位置、姿态" vertex="1">
+                    <mxGeometry height="90" width="210" x="1160" y="220" as="geometry"/>
                 </mxCell>
-                <mxCell id="in0" value="&lt;b&gt;推理输入&lt;/b&gt;&lt;br&gt;历史状态+条件特征&lt;br&gt;无未来真值" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="40" y="590" width="210" height="90" as="geometry"/>
+                <mxCell id="in0" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;spacing=7;" value="&lt;b&gt;推理输入&lt;/b&gt;&lt;br&gt;历史状态+条件特征&lt;br&gt;无未来真值" vertex="1">
+                    <mxGeometry height="90" width="210" x="40" y="590" as="geometry"/>
                 </mxCell>
-                <mxCell id="in1" value="&lt;b&gt;sample_noise&lt;/b&gt;&lt;br&gt;初值 [B,64,J,8]" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="320" y="590" width="210" height="90" as="geometry"/>
+                <mxCell id="in1" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=12;spacing=7;" value="&lt;b&gt;sample_noise&lt;/b&gt;&lt;br&gt;初值 [B,64,J,8]" vertex="1">
+                    <mxGeometry height="90" width="210" x="320" y="590" as="geometry"/>
                 </mxCell>
-                <mxCell id="in2" value="&lt;b&gt;去噪循环 ×10&lt;/b&gt;&lt;br&gt;forward_layers → get_prediction&lt;br&gt;可选 RTC → scheduler.step" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="600" y="580" width="240" height="110" as="geometry"/>
+                <mxCell id="in2" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;spacing=7;" value="&lt;b&gt;去噪循环 ×10&lt;/b&gt;&lt;br&gt;forward_layers → get_prediction&lt;br&gt;可选 RTC → scheduler.step" vertex="1">
+                    <mxGeometry height="110" width="240" x="600" y="580" as="geometry"/>
                 </mxCell>
-                <mxCell id="in3" value="&lt;b&gt;原始返回&lt;/b&gt;&lt;br&gt;pred_actions [B,M,64,J,8]&lt;br&gt;默认 M=1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="900" y="590" width="225" height="95" as="geometry"/>
+                <mxCell id="in3" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" value="&lt;b&gt;原始返回&lt;/b&gt;&lt;br&gt;pred_actions [B,M,64,J,8]&lt;br&gt;默认 M=1" vertex="1">
+                    <mxGeometry height="95" width="225" x="900" y="590" as="geometry"/>
                 </mxCell>
-                <mxCell id="in4" value="&lt;b&gt;post_process&lt;/b&gt;&lt;br&gt;关节角反归一化&lt;br&gt;每样本一个字典" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="1190" y="590" width="210" height="90" as="geometry"/>
+                <mxCell id="in4" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=12;spacing=7;" value="&lt;b&gt;post_process&lt;/b&gt;&lt;br&gt;关节角反归一化&lt;br&gt;每样本一个字典" vertex="1">
+                    <mxGeometry height="90" width="210" x="1190" y="590" as="geometry"/>
                 </mxCell>
-                <mxCell id="note" value="&lt;b&gt;边界&lt;/b&gt;&lt;br&gt;解码器只输出张量；推理服务在模型外包装 JSON。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="350" y="840" width="680" height="85" as="geometry"/>
+                <mxCell id="note" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" value="&lt;b&gt;边界&lt;/b&gt;&lt;br&gt;解码器只输出张量；推理服务在模型外包装 JSON。" vertex="1">
+                    <mxGeometry height="85" width="680" x="350" y="840" as="geometry"/>
                 </mxCell>
-                <mxCell id="e15" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="tr0" target="tr1" parent="1">
+                <mxCell id="e15" edge="1" parent="1" source="tr0" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="tr1">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e16" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="tr1" target="tr2" parent="1">
+                <mxCell id="e16" edge="1" parent="1" source="tr1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="tr2">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e17" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="tr2" target="tr3" parent="1">
+                <mxCell id="e17" edge="1" parent="1" source="tr2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="tr3">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e18" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="tr3" target="tr4" parent="1">
+                <mxCell id="e18" edge="1" parent="1" source="tr3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="tr4">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e19" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="in0" target="in1" parent="1">
+                <mxCell id="e19" edge="1" parent="1" source="in0" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="in1">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e20" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="in1" target="in2" parent="1">
+                <mxCell id="e20" edge="1" parent="1" source="in1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="in2">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e21" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="in2" target="in3" parent="1">
+                <mxCell id="e21" edge="1" parent="1" source="in2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="in3">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="e22" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" edge="1" source="in3" target="in4" parent="1">
+                <mxCell id="e22" edge="1" parent="1" source="in3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#64748b;strokeWidth=2;" target="in4">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
-                <mxCell id="rtc" value="&lt;b&gt;异步推理可选输入&lt;/b&gt;&lt;br&gt;remaining_actions [B,R,J]&lt;br&gt;delay_horizon：整数&lt;br&gt;需配置 RTC 插件" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" vertex="1" parent="1">
-                    <mxGeometry x="350" y="1000" width="330" height="105" as="geometry"/>
+                <mxCell id="rtc" parent="1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;spacing=7;" value="&lt;b&gt;异步推理可选输入&lt;/b&gt;&lt;br&gt;remaining_actions [B,R,J]&lt;br&gt;delay_horizon：整数&lt;br&gt;需配置 RTC 插件" vertex="1">
+                    <mxGeometry height="105" width="330" x="350" y="1000" as="geometry"/>
                 </mxCell>
-                <mxCell id="added_rtc_in2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#d6b656;strokeWidth=2;dashed=1;" edge="1" source="rtc" target="in2" parent="1">
+                <mxCell id="added_rtc_in2" edge="1" parent="1" source="rtc" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=classic;strokeColor=#d6b656;strokeWidth=2;dashed=1;" target="in2">
                     <mxGeometry relative="1" as="geometry"/>
                 </mxCell>
             </root>
