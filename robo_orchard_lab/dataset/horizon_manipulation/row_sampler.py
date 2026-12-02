@@ -14,8 +14,8 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from bisect import bisect_right
-from typing import Annotated, Literal
+from bisect import bisect_left, bisect_right
+from typing import Annotated
 
 import numpy as np
 from datasets import Dataset as HFDataset
@@ -164,11 +164,12 @@ class EpisodeChunkSamplerConfig(MultiRowSamplerConfig[EpisodeChunkSampler]):
 
 
 class ProcessEpisodeChunkSampler(EpisodeChunkSampler):
-    """Sample a fixed-size chunk with a stride based on its anchor's progress.
+    """Sample a fixed-size chunk with future strides that change at nodes.
 
-    History is contiguous and includes the anchor. Every future step uses
-    the stride selected for that anchor. Episodes occupy contiguous packed
-    rows, and progress is the zero-based row offset divided by episode length.
+    History is contiguous and includes the anchor. Each progress bound marks
+    the last packed row whose offset divided by episode length is below that
+    bound. A future step that would pass a node samples the node instead and
+    uses the next stride from that node onward.
     """
 
     def __init__(self, cfg: "ProcessEpisodeChunkSamplerConfig") -> None:
@@ -180,17 +181,26 @@ class ProcessEpisodeChunkSampler(EpisodeChunkSampler):
 
     def get_sample_indices(self, index_dataset: HFDataset) -> list[int] | None:
         """Return anchors with complete future chunks, or None for padding."""
-        # NOTE: 这一步直接将超出的anchor过滤掉了，导致后续sample_row_idx中无法获取到超出的anchor的索引
-        bounds = self._episode_bounds(index_dataset)
         if not self.cfg.drop_incomplete_chunks:
             return None
-        return [
-            index
-            for start, stop in zip(bounds[:-1], bounds[1:], strict=True)
-            for index in range(start, stop - self.pred_steps)
-            if index + self.pred_steps * self._stride(index, start, stop)
-            < stop
-        ]
+        bounds = self._episode_bounds(index_dataset)
+        samples = []
+        for start, stop in zip(bounds[:-1], bounds[1:], strict=True):
+            candidates = range(start, stop - max(self.pred_steps, 0))
+            if not candidates:
+                continue
+            nodes = self._episode_nodes(start, stop)
+            # Clamping at nodes makes each forward step nondecreasing in
+            # its starting row, so complete anchors form an episode prefix.
+            complete_count = bisect_left(
+                candidates,
+                True,
+                key=lambda index, nodes=nodes: (
+                    len(self._future_indices(index, nodes)) < self.pred_steps
+                ),
+            )
+            samples.extend(candidates[:complete_count])
+        return samples
 
     def sample_row_idx(
         self,
@@ -216,10 +226,9 @@ class ProcessEpisodeChunkSampler(EpisodeChunkSampler):
         bounds = self._episode_bounds(index_dataset)
         episode = bisect_right(bounds, index) - 1
         start, stop = bounds[episode], bounds[episode + 1]
-        stride = self._stride(index, start, stop)
-        if self.cfg.drop_incomplete_chunks and (
-            index + self.pred_steps * stride >= stop
-        ):
+        future = self._future_indices(index, self._episode_nodes(start, stop))
+        missing = self.pred_steps - len(future)
+        if self.cfg.drop_incomplete_chunks and missing > 0:
             raise ValueError(
                 f"Row {index} has an incomplete future chunk. "
                 "Use get_sample_indices() to select eligible anchors."
@@ -229,10 +238,8 @@ class ProcessEpisodeChunkSampler(EpisodeChunkSampler):
             max(start, row)
             for row in range(index - self.hist_steps + 1, index + 1)
         ]
-        chunk.extend(
-            min(index + step * stride, stop - 1)
-            for step in range(1, self.pred_steps + 1)
-        )
+        chunk.extend(future)
+        chunk.extend([stop - 1] * missing)
         return {column: chunk for column in self.cfg.target_columns}
 
     def _episode_bounds(self, index_dataset: HFDataset) -> list[int]:
@@ -249,9 +256,32 @@ class ProcessEpisodeChunkSampler(EpisodeChunkSampler):
         self._episode_bounds_cache = (index_dataset, bounds)
         return bounds
 
-    def _stride(self, index: int, start: int, stop: int) -> int:
-        progress = (index - start) / (stop - start)
-        return self._strides[bisect_right(self._thresholds, progress)]
+    def _episode_nodes(self, start: int, stop: int) -> tuple[int, ...]:
+        """Return the threshold rows followed by the exclusive episode end."""
+        length = stop - start
+        nodes = []
+        for threshold in self._thresholds:
+            offset = int(threshold * length)
+            # Compare progress directly when the product rounds to a row.
+            if offset / length >= threshold:
+                offset -= 1
+            nodes.append(start + offset)
+        return (*nodes, stop)
+
+    def _future_indices(self, index: int, nodes: tuple[int, ...]) -> list[int]:
+        """Sample up to pred_steps real rows, stopping at the episode end."""
+        stop = nodes[-1]
+        segment = bisect_right(nodes, index)
+        future = []
+        for _ in range(self.pred_steps):
+            node = nodes[segment]
+            index = min(index + self._strides[segment], node)
+            if index == stop:
+                break
+            future.append(index)
+            if index == node:
+                segment = bisect_right(nodes, index, lo=segment + 1)
+        return future
 
 
 class ProcessEpisodeChunkSamplerConfig(EpisodeChunkSamplerConfig):
@@ -269,6 +299,7 @@ class ProcessEpisodeChunkSamplerConfig(EpisodeChunkSamplerConfig):
     ) = None
     """Map progress bounds in (0, 1] to positive strides in packed rows.
 
-    For example, {0.1: 3, 0.3: 2} uses stride 3 below 10%, stride 2 from
-    10% up to 30%, and stride 1 from 30% onward. None uses stride 1 throughout.
+    For example, {0.1: 3, 0.3: 2} uses stride 3 to reach the 10% node,
+    stride 2 from there to the 30% node, and stride 1 thereafter. Each node
+    is the last row below its progress bound. None uses stride 1 throughout.
     """

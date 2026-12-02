@@ -18,9 +18,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+from transformers import (
+    BatchFeature,
+    Qwen2_5_VLConfig,
+    Qwen2_5_VLForConditionalGeneration,
+)
 
+from robo_orchard_lab.models.bip3d.spatial_enhancer import (
+    DepthFusionSpatialEnhancer,
+)
 from robo_orchard_lab.models.holobrain import structure
+from robo_orchard_lab.models.holobrain.processor import (
+    HoloBrainProcessor,
+    HoloBrainProcessorCfg,
+)
 
 
 @pytest.fixture()
@@ -65,15 +76,18 @@ def model(monkeypatch):
         "build",
         lambda cfg: _Decoder() if cfg is not None else None,
     )
-    cfg = structure.HoloBrain_Qwen2_5_VLConfig(
+    cfg = structure.HoloBrain_Qwen2_5_VL_HC_TaskProgressConfig(
         vlm_pretrain="unused",
         decoder={},
     )
-    return structure.HoloBrain_Qwen2_5_VL(cfg).float().eval()
+    return structure.HoloBrain_Qwen2_5_VL_HC_TaskProgress(cfg).float().eval()
 
 
 class _Decoder(nn.Module):
     embed_dims = 8
+
+    def forward(self, feature_maps, **kwargs):
+        return {}
 
     def loss(self, outputs, inputs, **kwargs):
         return {"loss_action": torch.tensor(0.0, requires_grad=True)}
@@ -82,8 +96,56 @@ class _Decoder(nn.Module):
         return [{} for _ in outputs["task_progress"]]
 
 
+@pytest.fixture()
+def multimodal_inputs(model):
+    ids = torch.tensor(
+        [[0, 4, 27, 29, 26, 27, 29, 26, 5], [8, 7, 27, 29, 26, 27, 29, 26, 6]]
+    )
+    vision = model.vlm.config.vision_config
+    pixels = torch.randn(
+        16,
+        vision.in_channels * vision.temporal_patch_size * vision.patch_size**2,
+    )
+
+    class Processor:
+        tokenizer = model.vlm_processor.tokenizer
+
+        def __call__(self, **kwargs):
+            return BatchFeature(
+                data=dict(
+                    input_ids=ids,
+                    attention_mask=ids != 0,
+                    pixel_values=pixels,
+                    image_grid_thw=torch.tensor([[1, 2, 2]] * 4),
+                )
+            )
+
+    model.vlm_processor = Processor()
+    size = model.qwen_patch_size
+    return {
+        "imgs": torch.zeros(2, 2, 3, size, size),
+        "text": ["first task", "second task"],
+        "image_wh": torch.tensor([[[size, size]] * 2] * 2),
+        "projection_mat": torch.eye(4).repeat(2, 2, 1, 1),
+    }
+
+
 class TestHoloBrainProgress:
-    def test_multimodal_action_features_exclude_query(self, model):
+    def test_processor_preserves_optional_progress(self):
+        processor = HoloBrainProcessor(
+            HoloBrainProcessorCfg(valid_action_step=2)
+        )
+        actions = torch.arange(4 * 16 * 8).reshape(1, 4, 16, 8)
+        prediction = {"pred_actions": actions}
+        assert processor.post_process([prediction], {}).task_progress is None
+
+        progress = torch.tensor(0.625)
+        prediction["task_progress"] = progress
+        output = processor.post_process([prediction], {})
+        torch.testing.assert_close(output.action, actions[0, :2, :, 0])
+        assert output.task_progress is progress
+
+    def test_multimodal_vlm_preserves_prompt_token_alignment(self, model):
         ids = torch.tensor([[0, 4, 27, 29, 26, 5]])
         vision = model.vlm.config.vision_config
         pixels = torch.randn(
@@ -98,6 +160,8 @@ class TestHoloBrainProgress:
             pixel_values=pixels,
             image_grid_thw=torch.tensor([[1, 2, 2]]),
         )
+        assert "task_progress" not in output
+        assert all(h.shape[1] == ids.shape[1] for h in output.hidden_states)
         size = model.qwen_patch_size
         features, text = model._vlm_outputs_handler(
             output,
@@ -110,86 +174,78 @@ class TestHoloBrainProgress:
             [False, True, True, True, True]
         ]
 
-    def test_cot_query_keeps_sequence_alignment_and_gradients(
-        self, model, monkeypatch
-    ):
-        sequences = torch.tensor([[0, 4, 5, 6, 7], [8, 9, 5, 0, 0]])
-        monkeypatch.setattr(
-            model.vlm,
-            "generate",
-            lambda **kwargs: SimpleNamespace(sequences=sequences),
-        )
-        output = model._generate_vlm(
-            {
-                "input_ids": sequences[:, :2],
-                "attention_mask": sequences[:, :2] != 0,
-            }
-        )
-        assert output.sequences is sequences
-        assert all(h.shape[1] == 4 for h in output.hidden_states)
-        direct = model._forward_vlm(
-            input_ids=sequences[:, :-1],
-            attention_mask=sequences[:, :-1] != 0,
-        )
-        torch.testing.assert_close(output.task_progress, direct.task_progress)
-        output.task_progress.sum().backward()
-        assert model.vlm_overall_query.grad.abs().sum() > 0
-
-    def test_query_isolation_padding_and_context(self, model):
-        ids = torch.tensor([[0, 0, 4, 5], [0, 6, 7, 8]])
-        mask = ids != 0
-        first = model._forward_vlm(input_ids=ids, attention_mask=mask)
-        assert first.task_progress.shape == (2,)
-        assert ((first.task_progress > 0) & (first.task_progress < 1)).all()
-        assert all(h.shape[1] == ids.shape[1] for h in first.hidden_states)
+    def test_progress_reads_enhanced_features(self, model, multimodal_inputs):
+        model.spatial_enhancer = DepthFusionSpatialEnhancer(
+            embed_dims=model.decoder.embed_dims,
+            num_depth=4,
+            with_feature_3d=False,
+        ).eval()
+        first = model.predict(multimodal_inputs)
         with torch.no_grad():
-            model.vlm_overall_query.add_(
-                torch.randn_like(model.vlm_overall_query)
+            model.spatial_enhancer.fusion_norm.bias.add_(
+                torch.arange(model.decoder.embed_dims)
             )
-        changed = model._forward_vlm(input_ids=ids, attention_mask=mask)
-        for before, after in zip(
-            first.hidden_states, changed.hidden_states, strict=True
-        ):
-            torch.testing.assert_close(before[mask], after[mask])
-        assert not torch.allclose(first.task_progress, changed.task_progress)
-        padded_ids = ids.clone()
-        padded_ids[~mask] = 10
-        padded = model._forward_vlm(input_ids=padded_ids, attention_mask=mask)
-        torch.testing.assert_close(changed.task_progress, padded.task_progress)
-        unpadded = model._forward_vlm(input_ids=ids[:1, 2:])
-        torch.testing.assert_close(
-            changed.task_progress[:1], unpadded.task_progress
+        changed = model.predict(multimodal_inputs)
+        progress = torch.stack([result["task_progress"] for result in first])
+        changed_progress = torch.stack(
+            [result["task_progress"] for result in changed]
         )
-        context_ids = ids.clone()
-        context_ids[mask] = 12
-        context = model._forward_vlm(
-            input_ids=context_ids, attention_mask=mask
-        )
-        assert not torch.allclose(changed.task_progress, context.task_progress)
+        assert progress.shape == (2,)
+        assert ((progress > 0) & (progress < 1)).all()
+        assert not torch.allclose(progress, changed_progress)
 
-    def test_frozen_vlm_query_gradients_and_state_dict(self, model):
-        output = model._forward_vlm(input_ids=torch.tensor([[4, 5, 6]]))
-        nn.functional.mse_loss(output.task_progress, torch.ones(1)).backward()
-        assert model.vlm_overall_query.grad.abs().sum() > 0
+    @pytest.mark.parametrize(
+        ("with_cot", "freeze_vlm"),
+        [(False, True), (True, True), (True, False)],
+    )
+    def test_progress_gradients(
+        self, model, multimodal_inputs, monkeypatch, with_cot, freeze_vlm
+    ):
+        model.with_cot = with_cot
+        model.vlm.requires_grad_(not freeze_vlm)
+        if with_cot:
+            generate = model.vlm.generate
+
+            def generate_short_cot(**kwargs):
+                kwargs.update(
+                    max_new_tokens=3,
+                    pad_token_id=0,
+                    suppress_tokens=[27, 28, 29],
+                )
+                return generate(**kwargs)
+
+            monkeypatch.setattr(model.vlm, "generate", generate_short_cot)
+
+        model.train()
+        multimodal_inputs["task_progress"] = torch.tensor([0.0, 1.0])
+        losses = model(multimodal_inputs)
+        losses["loss_task_progress"].backward()
+        assert model.progress_query.grad.abs().sum() > 0
+        assert len(model.progress_cross_attn) == 2
+        for layer in model.progress_cross_attn:
+            assert layer.attention.in_proj_weight.grad.abs().sum() > 0
         assert model.progress_head[0].weight.grad.abs().sum() > 0
-        assert model.progress_head[2].weight.grad.abs().sum() > 0
-        assert all(p.grad is None for p in model.vlm.parameters())
+        assert model.feat_mapping[0].weight.grad.abs().sum() > 0
+        assert any(p.grad is not None for p in model.vlm.parameters()) == (
+            not freeze_vlm
+        )
         state = model.state_dict()
-        assert "vlm_overall_query" in state
+        assert "progress_query" in state
         assert "progress_head.0.weight" in state
         assert not any(k.startswith("vlm.") for k in state)
 
-    def test_unlabeled_loss_keeps_head_in_backward_graph(
-        self, model, monkeypatch
+    def test_unlabeled_loss_keeps_progress_branch_in_backward_graph(
+        self, model, multimodal_inputs
     ):
-        output = model._forward_vlm(input_ids=torch.tensor([[4, 5, 6]]))
-        monkeypatch.setattr(
-            model, "_forward", lambda inputs: (output, None, {}, None)
-        )
-        losses = model.loss({})
+        model.train()
+        losses = model(multimodal_inputs)
         assert losses["loss_task_progress"].item() == 0
-        sum(losses.values()).backward()
-        for parameter in model.progress_head.parameters():
+        losses["loss_task_progress"].backward()
+        for parameter in (
+            model.progress_query,
+            *model.progress_cross_attn.parameters(),
+            *model.progress_head.parameters(),
+        ):
             assert parameter.grad is not None
             assert torch.count_nonzero(parameter.grad) == 0
 

@@ -43,12 +43,6 @@ from robo_orchard_core.utils.cli import (  # noqa: E402
     pydantic_from_argparse,
 )
 from robo_orchard_core.utils.logging import LoggerManager  # noqa: E402
-from robo_orchard_lab.models.holobrain.pipeline import (  # noqa: E402
-    HoloBrainInferencePipeline,
-)
-from robo_orchard_lab.models.holobrain.processor import (  # noqa: E402
-    MultiArmManipulationInput,
-)
 
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HORIZON,
@@ -61,6 +55,13 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
     ControlledInference,
     ServiceControlGate,
     make_control_server,
+)
+from robo_orchard_lab.models.holobrain.pipeline import (  # noqa: E402
+    HoloBrainInferencePipeline,
+)
+from robo_orchard_lab.models.holobrain.processor import (  # noqa: E402
+    MultiArmManipulationInput,
+    MultiArmManipulationOutput,
 )
 
 logger = LoggerManager().get_child(__name__)
@@ -225,7 +226,7 @@ def _pipeline_has_rtc() -> bool:
 
 
 def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
-    """Run one serialized v1 inference and return native 30 Hz actions."""
+    """Run one serialized HC-TJ inference and return native 30 Hz actions."""
     request_started = time.perf_counter()
     model_input = _decode_hc_tj_async_request(request_data)
     decode_ms = (time.perf_counter() - request_started) * 1000
@@ -294,6 +295,7 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
             "[1..64,16], "
             f"got {actions.shape}"
         )
+    _print_task_progress(output)
     return {
         "actions": actions.astype(np.float32).tolist(),
         "joint_names": list(HC_TJ_JOINT_NAMES),
@@ -437,6 +439,7 @@ def decode_request(request_data: dict[str, Any]) -> MultiArmManipulationInput:
 
 
 def infer(request_data):
+    """Run inference and return the legacy interpolated action response."""
     try:
         model_input = decode_request(request_data)
         with _pipeline_lock:
@@ -464,10 +467,17 @@ def infer(request_data):
                 right_arm_actions=action_values[:, args.num_joints :].tolist(),
                 action_horizon=len(actions),
             )
+        _print_task_progress(output)
         return res
     except Exception as e:
         logging.exception(f"Error during inference: {e}")
         return None
+
+
+def _print_task_progress(output: MultiArmManipulationOutput) -> None:
+    """Emit the optional progress line displayed by the local launcher."""
+    if output.task_progress is not None:
+        print(f"[task_progress] {output.task_progress.item():.1%}", flush=True)
 
 
 @app.route(f"/{args.server_name}", methods=["POST"])

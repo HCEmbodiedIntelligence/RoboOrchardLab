@@ -19,7 +19,8 @@ import json
 import sys
 import types
 import unittest
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,7 +76,9 @@ class _FakePipeline:
         return cls()
 
     def __call__(self, _model_input):
-        return types.SimpleNamespace(action=torch.zeros((64, 16)))
+        return types.SimpleNamespace(
+            action=torch.zeros((64, 16)), task_progress=None
+        )
 
 
 class _FakeMultiArmManipulationInput:
@@ -120,6 +123,7 @@ def _load_script_module(inference_prefix: str = "inference"):
     fake_processor_module.MultiArmManipulationInput = (
         _FakeMultiArmManipulationInput
     )
+    fake_processor_module.MultiArmManipulationOutput = types.SimpleNamespace
 
     fake_flask_module = types.ModuleType("flask")
     fake_flask_module.Flask = lambda *_args, **_kwargs: _FakeFlaskApp()
@@ -189,11 +193,36 @@ class InferenceServerScriptTest(unittest.TestCase):
         )
         self.assertEqual(model_input.history_joint_state[0].shape, (16,))
 
-        output = module._infer_hc_tj_async(self._valid_async_request())
+        with redirect_stdout(StringIO()) as stdout:
+            output = module._infer_hc_tj_async(self._valid_async_request())
 
         self.assertEqual(np.asarray(output["actions"]).shape, (64, 16))
         self.assertEqual(output["joint_names"], list(HC_TJ_JOINT_NAMES))
         self.assertEqual(output["action_hz"], 30)
+        self.assertEqual(stdout.getvalue(), "")
+
+    def test_controlled_inference_prints_zero_task_progress(self):
+        module = _load_script_module()
+        module._require_control = True
+        module._control_token = "test-control-token"
+        module.request = types.SimpleNamespace(
+            headers={"Authorization": "Bearer test-control-token"},
+            files=self._valid_async_request(),
+            form={},
+        )
+        prediction = types.SimpleNamespace(
+            action=torch.zeros((64, 16)), task_progress=torch.tensor(0.0)
+        )
+        with (
+            patch.object(module, "pipeline", return_value=prediction),
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            response = module.hc_tj_controlled_model_infer()
+
+        self.assertEqual(response["status"], "ok")
+        self.assertEqual(response["action_horizon"], 64)
+        self.assertNotIn("task_progress", response)
+        self.assertEqual(stdout.getvalue(), "[task_progress] 0.0%\n")
 
     def test_rejects_wrong_shape_and_rtc_without_plugin(self):
         module = _load_script_module()

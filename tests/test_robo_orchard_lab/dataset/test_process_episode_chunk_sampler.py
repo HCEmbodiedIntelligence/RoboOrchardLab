@@ -51,7 +51,6 @@ class TestProcessEpisodeChunkSampler:
             cfg.model_dump_json()
         )()
         assert isinstance(sampler, ProcessEpisodeChunkSampler)
-        # assert sampler.get_sample_indices(source) is not None
         assert sampler.column_rows_keys["obs"] == [
             f"chunk_row_{i}" for i in range(6)
         ]
@@ -59,12 +58,12 @@ class TestProcessEpisodeChunkSampler:
         print("\nSource (episode frame index, data):")
         print(list(zip(source["frame_index"], source["obs"], strict=True)))
         expected = {
-            0: [0, 0, 3, 6, 9, 12],
-            1: [0, 1, 4, 7, 10, 13],
-            2: [1, 2, 4, 6, 8, 10],
-            5: [4, 5, 7, 9, 11, 13],
+            0: [0, 0, 1, 3, 5, 6],
+            1: [0, 1, 3, 5, 6, 7],
+            2: [1, 2, 4, 5, 6, 7],
+            5: [4, 5, 6, 7, 8, 9],
             6: [5, 6, 7, 8, 9, 10],
-            15: [14,15,16,17,18,19],
+            15: [14, 15, 16, 17, 18, 19],
         }
         for anchor, expected_indices in expected.items():
             indices = sampler.sample_row_idx(source, anchor)["obs"]
@@ -74,6 +73,23 @@ class TestProcessEpisodeChunkSampler:
                 f"{sampled['frame_index']} -> data {sampled['obs']}"
             )
             assert sampled["frame_index"] == expected_indices
+
+    @pytest.mark.parametrize(
+        ("pred_steps", "expected"),
+        [
+            (6, [1, 2, 5, 8, 11, 14, 19]),
+            (9, [1, 2, 5, 8, 11, 14, 19, 23, 24, 25]),
+        ],
+    )
+    def test_chunk_crosses_progress_nodes(self, pred_steps, expected):
+        source = Dataset.from_dict({"episode_index": [0] * 30})
+        sampler = ProcessEpisodeChunkSamplerConfig(
+            target_columns=["obs"],
+            hist_steps=1,
+            pred_steps=pred_steps,
+            pred_interval_dict={0.1: 2, 0.5: 3, 0.8: 5},
+        )()
+        assert sampler.sample_row_idx(source, 1)["obs"] == expected
 
     @pytest.mark.parametrize("thresholds", [None, {}])
     def test_default_stride_matches_original(self, thresholds):
@@ -101,12 +117,23 @@ class TestProcessEpisodeChunkSampler:
             pred_interval_dict={0.1: 3, 0.3: 2},
             drop_incomplete_chunks=True,
         )()
-        assert sampler.get_sample_indices(source) == [1, 2, 3, 8, 9, 10]
-        assert sampler.sample_row_idx(source, 1)["obs"] == [0, 0, 1, 3, 5]
-        assert sampler.sample_row_idx(source, 8)["obs"] == [7, 7, 8, 10, 12]
-        for anchor in [0, 4, 5, 6, 7, 11, 12]:
+        assert sampler.get_sample_indices(source) == [0, 1, 2, 3, 7, 8, 9, 10]
+        assert sampler.sample_row_idx(source, 0)["obs"] == [0, 0, 0, 1, 2]
+        assert sampler.sample_row_idx(source, 7)["obs"] == [7, 7, 7, 8, 9]
+        for anchor in [4, 5, 6, 11, 12]:
             with pytest.raises(ValueError, match="incomplete future chunk"):
                 sampler.sample_row_idx(source, anchor)
+
+    def test_coincident_nodes_and_tail_padding(self):
+        source = Dataset.from_dict({"episode_index": [0] * 6 + [1]})
+        sampler = ProcessEpisodeChunkSamplerConfig(
+            target_columns=["obs"],
+            hist_steps=1,
+            pred_steps=3,
+            pred_interval_dict={0.34: 3, 0.4: 9, 1.0: 2},
+        )()
+        assert sampler.sample_row_idx(source, 1)["obs"] == [1, 2, 4, 5]
+        assert sampler.sample_row_idx(source, 2)["obs"] == [2, 4, 5, 5]
 
     @pytest.mark.parametrize(
         "thresholds", [{0: 1}, {1.1: 1}, {0.1: 0}, {0.1: 1.5}]
@@ -171,10 +198,10 @@ def hc_tj_path(tmp_path, monkeypatch):
     [
         (None, EpisodeChunkSampler, [(0, 4), (4, 4), (4, 10)], [0, 0, 1, 2]),
         (
-            {0.1: 3, 0.3: 2},
+            {0.4: 3, 1.0: 2},
             ProcessEpisodeChunkSampler,
-            [(0, 3), (3, 3), (3, 9)],
-            [0, 1, 3, 5],
+            [(0, 3), (3, 3), (3, 8)],
+            [0, 0, 2, 4],
         ),
     ],
 )
