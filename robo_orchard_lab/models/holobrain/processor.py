@@ -18,7 +18,6 @@ import os
 import shutil
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
-from pathlib import Path
 
 import numpy as np
 import torch
@@ -100,6 +99,9 @@ class MultiArmManipulationOutput:
     action: TENSOR_TYPE
     """The predicted action tensor. This could represent target joint
     positions, end-effector velocities, or another action space format."""
+
+    task_progress: torch.Tensor | None = None
+    """The model's scalar task progress in [0, 1], when provided."""
 
 
 class Struct2Dict:
@@ -183,12 +185,16 @@ class HoloBrainProcessor(ModelIOProcessor):
         return data
 
     def post_process(self, model_outputs, batch) -> MultiArmManipulationOutput:
+        """Return the first sample's joint trajectory and optional progress."""
+        prediction = model_outputs[0]
         # only output one trajectory in joint angle format
         # action shape: num_pred_steps x num_joint
-        action = model_outputs[0]["pred_actions"][0][..., 0]
+        action = prediction["pred_actions"][0][..., 0]
         if self.cfg.valid_action_step is not None:
             action = action[: self.cfg.valid_action_step]
-        return MultiArmManipulationOutput(action=action)
+        return MultiArmManipulationOutput(
+            action=action, task_progress=prediction.get("task_progress")
+        )
 
     def save(self, path, processor_name, urdf_dir="./urdf"):
         os.makedirs(path, exist_ok=True)

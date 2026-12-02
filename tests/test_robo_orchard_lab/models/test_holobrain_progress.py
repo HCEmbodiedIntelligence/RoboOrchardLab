@@ -28,6 +28,10 @@ from robo_orchard_lab.models.bip3d.spatial_enhancer import (
     DepthFusionSpatialEnhancer,
 )
 from robo_orchard_lab.models.holobrain import structure
+from robo_orchard_lab.models.holobrain.processor import (
+    HoloBrainProcessor,
+    HoloBrainProcessorCfg,
+)
 
 
 @pytest.fixture()
@@ -127,6 +131,20 @@ def multimodal_inputs(model):
 
 
 class TestHoloBrainProgress:
+    def test_processor_preserves_optional_progress(self):
+        processor = HoloBrainProcessor(
+            HoloBrainProcessorCfg(valid_action_step=2)
+        )
+        actions = torch.arange(4 * 16 * 8).reshape(1, 4, 16, 8)
+        prediction = {"pred_actions": actions}
+        assert processor.post_process([prediction], {}).task_progress is None
+
+        progress = torch.tensor(0.625)
+        prediction["task_progress"] = progress
+        output = processor.post_process([prediction], {})
+        torch.testing.assert_close(output.action, actions[0, :2, :, 0])
+        assert output.task_progress is progress
+
     def test_multimodal_vlm_preserves_prompt_token_alignment(self, model):
         ids = torch.tensor([[0, 4, 27, 29, 26, 5]])
         vision = model.vlm.config.vision_config

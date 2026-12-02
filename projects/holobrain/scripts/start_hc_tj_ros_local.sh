@@ -9,6 +9,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 观测直接订阅 /observation/*；动作通过 HC 中间件程序控制入口下发。
 启动前检查与机器人有线 NTP 时钟的同步，失败则不启动控制。
 HC_TJ_NTP_SERVER 可指定机器人有线 IPv4 地址，默认 192.168.2.33。
+HC_TJ_MODEL_DIR 可指定导出模型目录，HC_TJ_INFERENCE_PREFIX 可指定推理配置前缀。
+默认优先使用 hc_tj.config.json，缺少时尝试 dev_test.config.json。
 EOF
   exit 0
 fi
@@ -61,6 +63,13 @@ trap 'exit 143' TERM
 
 [[ -x "${PYTHON}" ]] || { echo "[local-launcher] 找不到 Python: ${PYTHON}" >&2; exit 2; }
 [[ -d "${MODEL_DIR}" ]] || { echo "[local-launcher] 找不到模型目录: ${MODEL_DIR}" >&2; exit 2; }
+INFERENCE_PREFIX="${HC_TJ_INFERENCE_PREFIX:-}"
+if [[ -z "${INFERENCE_PREFIX}" ]]; then
+  INFERENCE_PREFIX="hc_tj"
+  if [[ ! -f "${MODEL_DIR}/hc_tj.config.json" && -f "${MODEL_DIR}/dev_test.config.json" ]]; then
+    INFERENCE_PREFIX="dev_test"
+  fi
+fi
 [[ -f "${URDF_PATH}" ]] || { echo "[local-launcher] 找不到机器人 URDF: ${URDF_PATH}" >&2; exit 2; }
 [[ -f "${FASTRTPS_DEFAULT_PROFILES_FILE}" ]] || {
   echo "[local-launcher] 找不到 DDS 配置: ${FASTRTPS_DEFAULT_PROFILES_FILE}" >&2
@@ -88,15 +97,17 @@ echo "[local-launcher] 直接订阅 /observation/cameras/head/*、关节和手�
 echo "[local-launcher] 检查机器人有线时钟：连续 2 秒偏差不超过 10 ms。"
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_clock_check.py" \
   --server "${HC_TJ_NTP_SERVER:-192.168.2.33}"
-echo "[local-launcher] 启动 GPU 推理服务，日志: ${INFERENCE_LOG}"
+echo "[local-launcher] 启动 GPU 推理服务，配置: ${INFERENCE_PREFIX}，日志: ${INFERENCE_LOG}"
+# Keep the full server log and show progress lines immediately in green.
 "${PYTHON}" "${SCRIPT_DIR}/inference_server.py" \
   --model_dir "${MODEL_DIR}" \
-  --inference_prefix hc_tj \
+  --inference_prefix "${INFERENCE_PREFIX}" \
   --server_name holobrain \
   --port "${INFERENCE_PORT}" \
   --require_control true \
   --control_token "${HC_TJ_CONTROL_TOKEN}" \
-  >"${INFERENCE_LOG}" 2>&1 &
+  > >(tee "${INFERENCE_LOG}" |
+    awk '/^\[task_progress\] / { printf "\033[32m%s\033[0m\n", $0; fflush() }') 2>&1 &
 INFERENCE_PID=$!
 
 echo "[local-launcher] 等待模型加载完成..."
