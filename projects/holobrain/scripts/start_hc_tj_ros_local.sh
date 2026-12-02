@@ -29,7 +29,7 @@ source /opt/ros/humble/setup.bash
 set -u
 
 PYTHON="${HC_TJ_PYTHON:-/home/hc-em-lap/miniforge3/envs/holobrain/bin/python}"
-MODEL_DIR="${HC_TJ_MODEL_DIR:-/home/hc-em-lap/workspace/weights/holobrain/261125_export/model/}"
+MODEL_DIR="${HC_TJ_MODEL_DIR:-/home/hc-em-lap/workspace/weights/holobrain/261130_export/model/}"
 URDF_PATH="${HC_TJ_URDF_PATH:-${REPOSITORY_ROOT}/projects/holobrain/assets/hc_tj_robot.urdf}"
 INFERENCE_PORT="${HC_TJ_INFERENCE_PORT:-2000}"
 INSTRUCTION="${*:-${HC_TJ_INSTRUCTION:-grasp red snack}}"
@@ -96,7 +96,7 @@ echo "[local-launcher] ROS_DOMAIN_ID=${ROS_DOMAIN_ID} DDS=${FASTRTPS_DEFAULT_PRO
 echo "[local-launcher] 直接订阅 /observation/cameras/head/*、关节和手部反馈。"
 echo "[local-launcher] 检查机器人有线时钟：连续 2 秒偏差不超过 10 ms。"
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_clock_check.py" \
-  --server "${HC_TJ_NTP_SERVER:-192.168.2.33}"
+  --server "${HC_TJ_NTP_SERVER:-192.168.8.7}"
 echo "[local-launcher] 启动 GPU 推理服务，配置: ${INFERENCE_PREFIX}，日志: ${INFERENCE_LOG}"
 # Keep the full server log and show progress lines immediately in green.
 "${PYTHON}" "${SCRIPT_DIR}/inference_server.py" \
@@ -129,7 +129,7 @@ done
 # Model loading may take minutes; do not reuse an earlier clock qualification.
 echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步。"
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_clock_check.py" \
-  --server "${HC_TJ_NTP_SERVER:-192.168.2.33}"
+  --server "${HC_TJ_NTP_SERVER:-192.168.8.7}"
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
@@ -139,8 +139,8 @@ echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
   --urdf-path "${URDF_PATH}" \
   --depth-units-per-meter "${HC_TJ_DEPTH_UNITS_PER_METER:-1000}" \
   --control-token "${HC_TJ_CONTROL_TOKEN}" \
-  --inference-hz "${HC_TJ_INFERENCE_HZ:-15.0}" \
-  --control-hz "${HC_TJ_CONTROL_HZ:-100.0}" \
+  --inference-hz "${HC_TJ_INFERENCE_HZ:-30.0}" \
+  --control-hz "${HC_TJ_CONTROL_HZ:-30.0}" \
   --color-topic /observation/cameras/head/color/compressed \
   --depth-topic /observation/cameras/head/depth/compressed \
   --calibration-topic /observation/cameras/head/calibration \

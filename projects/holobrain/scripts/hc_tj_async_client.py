@@ -147,7 +147,7 @@ class HcTjAsyncClientConfig:
     max_arm_acceleration_rad_s2: float = 10
     """Command acceleration bound retained across chunks, in rad/s²."""
     first_point_jump_rad: float = 0.30
-    latency_ewma_alpha: float = 0.9
+    latency_ewma_alpha: float = 0.2
     color_topic: str = "/observation/cameras/head/color/compressed"
     depth_topic: str = "/observation/cameras/head/depth/compressed"
     calibration_topic: str = "/observation/cameras/head/calibration"
