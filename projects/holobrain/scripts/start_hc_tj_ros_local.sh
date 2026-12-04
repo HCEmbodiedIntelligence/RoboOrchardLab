@@ -176,7 +176,7 @@ echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
   --control-hz "${HC_TJ_CONTROL_HZ:-100.0}" \
   --color-topic /observation/cameras/head/color/compressed \
   --depth-topic /observation/cameras/head/depth/compressed \
-  --calibration-topic /observation/cameras/head/calibration \
+  --calibration-topic /observation/cameras/head/camera_info \
   --extrinsics-topic /observation/cameras/head/extrinsics \
   --joint-state-topic /observation/joint_states \
   --hand-state-topic /observation/hands/joint_states \

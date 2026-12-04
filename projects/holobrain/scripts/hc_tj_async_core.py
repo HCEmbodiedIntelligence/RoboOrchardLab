@@ -45,13 +45,17 @@ __all__ = [
     "RIGHT_HAND_OPEN",
     "TimedValue",
     "arm_actions",
+    "base_to_zhi_transform",
+    "gripper_hand_command",
     "hand_command",
     "interpolate_actions",
     "load_arm_joint_limits",
     "measured_hand_closures",
     "nearest_timed_value",
     "parse_camera_calibration",
+    "parse_camera_info_msg",
     "parse_robot_camera_extrinsics",
+    "parse_transform_stamped_extrinsics",
     "sample_actions",
     "trim_elapsed_actions",
     "validate_action_chunk",
@@ -698,6 +702,141 @@ def nearest_timed_value(
             f"tolerance_ms={tolerance_ns / 1e6:.3f}"
         )
     return selected
+
+
+def _axis_angle_transform(
+    xyz: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    angle: float,
+) -> np.ndarray:
+    if not math.isfinite(angle):
+        raise ValueError("joint angle must be finite")
+    c, s = math.cos(angle), math.sin(angle)
+    t = 1.0 - c
+    ax, ay, az = axis
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm <= 1e-12:
+        raise ValueError("joint axis must be non-zero")
+    x, y, z = ax / norm, ay / norm, az / norm
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = np.asarray(
+        [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ],
+        dtype=np.float64,
+    )
+    mat[:3, 3] = np.asarray(xyz, dtype=np.float64)
+    return mat
+
+
+def base_to_zhi_transform(leg_1: float, leg_2: float, zhi: float) -> np.ndarray:
+    """Compute exact X1 URDF ``base_link -> zhi_Link`` transform."""
+    t1 = _axis_angle_transform((0.14903, -0.072533, 0.347), (0.0, -1.0, 0.0), float(leg_1))
+    t2 = _axis_angle_transform((0.0026826, 0.00018389, 0.37383), (0.0, 1.0, 0.0), float(leg_2))
+    t3 = _axis_angle_transform((0.0, -0.0066, 0.35), (0.0, 1.0, 0.0), float(zhi))
+    return t1 @ t2 @ t3
+
+
+def gripper_hand_command(
+    closure: float, *, threshold: float = 0.5
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Build standard ``['gripper', 'gripper_bin']`` hand JointState payload."""
+    if not math.isfinite(closure):
+        raise ValueError("hand closure must be finite")
+    clipped = float(np.clip(closure, 0.0, 1.0))
+    return (
+        ("gripper", "gripper_bin"),
+        np.asarray([clipped, float(clipped >= threshold)], dtype=np.float64),
+    )
+
+
+def parse_camera_info_msg(message: Any) -> np.ndarray:
+    """Parse ``sensor_msgs/msg/CameraInfo`` into a 4x4 RGB intrinsic matrix."""
+    try:
+        width = int(message.width)
+        height = int(message.height)
+        if width <= 0 or height <= 0:
+            raise ValueError("CameraInfo width/height must be positive")
+        k = np.asarray(list(message.k), dtype=np.float64)
+        d = np.asarray(list(message.d), dtype=np.float64)
+        if k.shape != (9,) or not np.all(np.isfinite(k)):
+            raise ValueError("CameraInfo K must have 9 finite numbers")
+        if not np.all(np.isfinite(d)):
+            raise ValueError("CameraInfo D must be finite")
+        fx, fy, cx, cy = float(k[0]), float(k[4]), float(k[2]), float(k[5])
+        if min(fx, fy) <= 0.0:
+            raise ValueError("CameraInfo focal lengths must be positive")
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid CameraInfo message: {error}") from error
+    intrinsic = np.eye(4, dtype=np.float64)
+    intrinsic[0, 0], intrinsic[1, 1] = fx, fy
+    intrinsic[0, 2], intrinsic[1, 2] = cx, cy
+    return intrinsic
+
+
+def parse_transform_stamped_extrinsics(
+    message: Any,
+    *,
+    waist_positions: tuple[float, float, float] | None = None,
+) -> np.ndarray:
+    """Parse ``TransformStamped`` into ``zhi_to_eye`` (inverse of ``zhi_Link -> eye``)."""
+    try:
+        frame_id = str(message.header.frame_id).strip()
+        tr = message.transform.translation
+        rot = message.transform.rotation
+        translation = np.asarray([tr.x, tr.y, tr.z], dtype=np.float64)
+        quat_xyzw = np.asarray([rot.x, rot.y, rot.z, rot.w], dtype=np.float64)
+        if not np.all(np.isfinite(translation)) or not np.all(
+            np.isfinite(quat_xyzw)
+        ):
+            raise ValueError("translation/rotation must be finite")
+        norm = float(np.linalg.norm(quat_xyzw))
+        if not math.isclose(norm, 1.0, abs_tol=1e-5):
+            raise ValueError("transform quaternion must be normalized")
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid TransformStamped extrinsics: {error}") from error
+
+    x, y, z, w = quat_xyzw / norm
+    rotation = np.asarray(
+        [
+            [
+                1 - 2 * (y * y + z * z),
+                2 * (x * y - z * w),
+                2 * (x * z + y * w),
+            ],
+            [
+                2 * (x * y + z * w),
+                1 - 2 * (x * x + z * z),
+                2 * (y * z - x * w),
+            ],
+            [
+                2 * (x * z - y * w),
+                2 * (y * z + x * w),
+                1 - 2 * (x * x + y * y),
+            ],
+        ],
+        dtype=np.float64,
+    )
+    parent_to_cam = np.eye(4, dtype=np.float64)
+    parent_to_cam[:3, :3] = rotation
+    parent_to_cam[:3, 3] = translation
+
+    if frame_id == "zhi_Link":
+        zhi_to_cam = parent_to_cam
+    elif frame_id == "base_link":
+        if waist_positions is None or len(waist_positions) != 3:
+            raise ValueError(
+                "waist_positions (leg_1, leg_2, zhi) required for base_link extrinsics"
+            )
+        t_base_to_zhi = base_to_zhi_transform(*waist_positions)
+        zhi_to_cam = np.linalg.inv(t_base_to_zhi) @ parent_to_cam
+    else:
+        raise ValueError(
+            f"unsupported extrinsics frame_id {frame_id!r}; expected 'base_link' or 'zhi_Link'"
+        )
+    return np.linalg.inv(zhi_to_cam)
 
 
 def parse_camera_calibration(payload: str | dict[str, Any]) -> np.ndarray:
