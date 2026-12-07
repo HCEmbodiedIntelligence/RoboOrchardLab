@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Reference FastDDS profile; start_hc_tj_ros_local.sh renders a runtime copy from HC_TJ_ROBOT_IP. -->
 <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
   <transport_descriptors>
     <transport_descriptor>
@@ -12,7 +13,7 @@
       <sendBufferSize>16777216</sendBufferSize>
       <receiveBufferSize>16777216</receiveBufferSize>
       <interfaceWhiteList>
-        <address>192.168.2.100</address>
+        <address>192.168.8.8</address>
       </interfaceWhiteList>
     </transport_descriptor>
   </transport_descriptors>
@@ -25,7 +26,7 @@
       </userTransports>
       <builtin>
         <initialPeersList>
-          <locator><udpv4><address>192.168.2.33</address></udpv4></locator>
+          <locator><udpv4><address>192.168.8.7</address></udpv4></locator>
         </initialPeersList>
       </builtin>
     </rtps>

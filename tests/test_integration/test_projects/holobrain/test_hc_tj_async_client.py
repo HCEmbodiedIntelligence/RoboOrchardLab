@@ -399,8 +399,11 @@ def ros(monkeypatch):
             ),
         ),
         "sensor_msgs.msg": SimpleNamespace(
-            JointState=Message, CompressedImage=Message
+            JointState=Message,
+            CompressedImage=Message,
+            CameraInfo=Message,
         ),
+        "geometry_msgs.msg": SimpleNamespace(TransformStamped=Message),
         "std_msgs.msg": SimpleNamespace(String=Message),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -866,7 +869,7 @@ class TestInterfaceConfig:
         cfg = config()
         assert cfg.color_topic == "/observation/cameras/head/color/compressed"
         assert cfg.depth_topic == "/observation/cameras/head/depth/compressed"
-        assert cfg.calibration_topic == "/observation/cameras/head/calibration"
+        assert cfg.calibration_topic == "/observation/cameras/head/camera_info"
         assert cfg.extrinsics_topic == "/observation/cameras/head/extrinsics"
         assert cfg.joint_state_topic == "/observation/joint_states"
         assert cfg.joint_command_topic == "/hc_teleop/joint_cmd"

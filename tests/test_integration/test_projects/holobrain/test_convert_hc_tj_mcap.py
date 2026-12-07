@@ -35,6 +35,7 @@ from projects.holobrain.scripts.convert_hc_tj_mcap import (
 )
 from projects.holobrain.scripts.hc_tj_mcap_profiles import (
     HOLOBRAIN_JOINT_NAMES,
+    ROBOT_PROFILES,
 )
 from projects.holobrain.scripts.replay_hc_tj_mcap_urdf import (
     FINGER_MAX_POSITION_RAD,
@@ -108,7 +109,13 @@ def _extrinsics() -> dict:
     }
 
 
-def _write_synthetic_mcap(path: Path, *, october: bool = False) -> Path:
+def _write_synthetic_mcap(
+    path: Path,
+    *,
+    october: bool = False,
+    camera_info: bool = False,
+    stamped_pose: bool = False,
+) -> Path:
     from rosbags.rosbag2 import StoragePlugin, Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -133,6 +140,10 @@ def _write_synthetic_mcap(path: Path, *, october: bool = False) -> Path:
             CALIBRATION_TOPIC: "/observation/cameras/head/calibration",
             EXTRINSICS_TOPIC: "/observation/cameras/head/extrinsics",
         }
+        if camera_info:
+            topic_map[CALIBRATION_TOPIC] = (
+                "/observation/cameras/head/camera_info"
+            )
         connections = {
             topic: writer.add_connection(
                 topic_map[topic] if october else topic,
@@ -146,8 +157,12 @@ def _write_synthetic_mcap(path: Path, *, october: bool = False) -> Path:
                 JOINT_COMMAND_TOPIC: "sensor_msgs/msg/JointState",
                 RIGHT_FINGER_COMMAND_TOPIC: "sensor_msgs/msg/JointState",
                 LEFT_FINGER_COMMAND_TOPIC: "sensor_msgs/msg/JointState",
-                CALIBRATION_TOPIC: "std_msgs/msg/String",
-                EXTRINSICS_TOPIC: "std_msgs/msg/String",
+                CALIBRATION_TOPIC: "sensor_msgs/msg/CameraInfo"
+                if camera_info
+                else "std_msgs/msg/String",
+                EXTRINSICS_TOPIC: "geometry_msgs/msg/TransformStamped"
+                if stamped_pose
+                else "std_msgs/msg/String",
             }.items()
         }
 
@@ -175,6 +190,8 @@ def _write_synthetic_mcap(path: Path, *, october: bool = False) -> Path:
                 RIGHT_FINGER_COMMAND_TOPIC,
                 LEFT_FINGER_COMMAND_TOPIC,
             ):
+                if camera_info or stamped_pose:
+                    message = replace(message, name=["gripper_bin"])
                 prefix = message.name[0][0]
                 message = replace(
                     message,
@@ -189,16 +206,51 @@ def _write_synthetic_mcap(path: Path, *, october: bool = False) -> Path:
                 raw + (bytes(8) if zero_tail and not october else b""),
             )
 
-        write(
-            CALIBRATION_TOPIC,
-            string_type(data=json.dumps(_calibration())),
-            900_000_000,
-        )
-        write(
-            EXTRINSICS_TOPIC,
-            string_type(data=json.dumps(_extrinsics())),
-            900_000_001,
-        )
+        calibration = string_type(data=json.dumps(_calibration()))
+        pose = string_type(data=json.dumps(_extrinsics()))
+        header = header_type(stamp=time_type(0, 900_000_000), frame_id="eye")
+        if camera_info:
+            # The recorder can publish both formats during a camera upgrade.
+            old = writer.add_connection(
+                "/observation/cameras/head/calibration",
+                "std_msgs/msg/String",
+                typestore=typestore,
+            )
+            writer.write(
+                old,
+                900_000_000,
+                typestore.serialize_cdr(
+                    string_type(data="obsolete"), "std_msgs/msg/String"
+                ),
+            )
+            calibration = types["sensor_msgs/msg/CameraInfo"](
+                header=header,
+                height=4,
+                width=6,
+                distortion_model="plumb_bob",
+                d=np.array([0.25]),
+                k=np.array([4.0, 0, 3, 0, 4.1, 2, 0, 0, 1]),
+                r=np.eye(3).ravel(),
+                p=np.zeros(12),
+                binning_x=0,
+                binning_y=0,
+                roi=types["sensor_msgs/msg/RegionOfInterest"](
+                    0, 0, 0, 0, False
+                ),
+            )
+        if stamped_pose:
+            pose = types["geometry_msgs/msg/TransformStamped"](
+                replace(header, frame_id="zhi_Link"),
+                "camera_head",
+                types["geometry_msgs/msg/Transform"](
+                    types["geometry_msgs/msg/Vector3"](0.1, 0.2, 0.3),
+                    types["geometry_msgs/msg/Quaternion"](
+                        0.1, 0.2, 0.3, 0.9273618495
+                    ),
+                ),
+            )
+        write(CALIBRATION_TOPIC, calibration, 900_000_000)
+        write(EXTRINSICS_TOPIC, pose, 900_000_001)
         for index, timestamp_ns in enumerate((1_000_000_000, 1_040_000_000)):
             stamp = time_type(
                 sec=timestamp_ns // 1_000_000_000,
@@ -345,6 +397,7 @@ def test_synthetic_mcap_converts_to_ro_dataset(
         instruction="Move both arms.",
     )
 
+    assert report["robot_type"] == ("X1_old" if october else "X1_io")
     assert report["recovery"]["recovered"] is False
     assert report["episode_count"] == 1
     assert report["total_frames"] == 2
@@ -428,6 +481,51 @@ def test_synthetic_mcap_converts_to_ro_dataset(
     assert decoded_depth.shape == (4, 6)
 
 
+@pytest.mark.parametrize(
+    "camera_info,stamped_pose,requested",
+    [(True, True, "auto"), (True, False, "X1"), (False, True, "auto")],
+)
+def test_x1_camera_formats_round_trip(
+    tmp_path: Path,
+    synthetic_urdf: Path,
+    camera_info: bool,
+    stamped_pose: bool,
+    requested: str,
+) -> None:
+    path = _write_synthetic_mcap(
+        tmp_path / "bag",
+        october=True,
+        camera_info=camera_info,
+        stamped_pose=stamped_pose,
+    )
+    output = tmp_path / "dataset"
+    report = convert_hc_tj_mcap(
+        input_path=path,
+        output_path=output,
+        urdf_path=synthetic_urdf,
+        robot_type=requested,
+        task_name="task",
+        instruction="Move.",
+    )
+    assert report["robot_type"] == "X1"
+    assert report["total_frames"] == 2
+    frame = RODataset(str(output))[1]
+    for column in ("head", "head_depth"):
+        image = frame[column]
+        assert image.pose.parent_frame_id == "zhi_Link"
+        np.testing.assert_allclose(image.pose.xyz[0], [0.1, 0.2, 0.3])
+        np.testing.assert_allclose(
+            image.pose.quat[0], [0.92736185, 0.1, 0.2, 0.3], atol=1e-6
+        )
+        np.testing.assert_allclose(
+            image.distortion.coefficients.reshape(-1),
+            [0.25 if camera_info else 0, 0, 0, 0, 0],
+        )
+    np.testing.assert_array_equal(
+        frame["actions"].position[0, [7, 15]], [1, 0]
+    )
+
+
 def test_october_projection_validates_and_does_not_mutate() -> None:
     from rosbags.typesys import Stores, get_typestore
 
@@ -442,7 +540,7 @@ def test_october_projection_validates_and_does_not_mutate() -> None:
         effort=np.array([]),
     )
     topic = "/action/right_hand/joint_states"
-    sample = _parse_finger_sample(message, 1, topic, "R_ban", singleton=False)
+    sample = _parse_finger_sample(message, 1, topic, ROBOT_PROFILES["X1_old"])
     assert sample.position == 1.0
     assert message.position.tolist() == [0.25, 1.0]
     assert message.name == ["unused", "R_ban"]
@@ -453,11 +551,11 @@ def test_october_projection_validates_and_does_not_mutate() -> None:
         replace(message, velocity=np.array([1.0])),
     ):
         with pytest.raises(ValueError, match="joint names|values"):
-            _parse_finger_sample(invalid, 1, topic, "R_ban", singleton=False)
+            _parse_finger_sample(invalid, 1, topic, ROBOT_PROFILES["X1_old"])
     for value in (0.5, np.nan):
         invalid = replace(message, position=np.array([0.25, value]))
         with pytest.raises(ValueError, match="binary"):
-            _parse_finger_sample(invalid, 1, topic, "R_ban", singleton=False)
+            _parse_finger_sample(invalid, 1, topic, ROBOT_PROFILES["X1_old"])
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -579,7 +677,12 @@ def test_failed_force_overwrite_preserves_existing_dataset(
 
 
 def _write_x1l(
-    path: Path, *, missing_depth=False, stale_pose=False, bad_frame=False
+    path: Path,
+    *,
+    missing_depth=False,
+    stale_pose=False,
+    bad_frame=False,
+    head_camera_info=False,
 ) -> Path:
     """Write three moving cameras with distinct RGB/depth sampling times."""
     from rosbags.rosbag2 import StoragePlugin, Writer
@@ -592,6 +695,12 @@ def _write_x1l(
     string_type = types["std_msgs/msg/String"]
     cameras = ("head", "left_wrist", "right_wrist")
     with Writer(path, version=9, storage_plugin=StoragePlugin.MCAP) as writer:
+        if head_camera_info:
+            writer.add_connection(
+                "/observation/cameras/head/camera_info",
+                "sensor_msgs/msg/CameraInfo",
+                typestore=store,
+            )
         connections = {}
 
         def write(topic, timestamp, message):
@@ -726,14 +835,14 @@ def test_x1l_three_camera_round_trip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Exercise default URDF selection without requiring the local CAD bundle.
-    from projects.holobrain.scripts.hc_tj_mcap_profiles import ROBOT_PROFILES
-
     monkeypatch.setitem(
         ROBOT_PROFILES,
         "X1L",
         replace(ROBOT_PROFILES["X1L"], urdf=synthetic_urdf),
     )
-    source = _write_x1l(tmp_path / "bag", stale_pose=stale_pose)
+    source = _write_x1l(
+        tmp_path / "bag", stale_pose=stale_pose, head_camera_info=True
+    )
     output = tmp_path / "dataset"
     report = convert_hc_tj_mcap(
         input_path=source,

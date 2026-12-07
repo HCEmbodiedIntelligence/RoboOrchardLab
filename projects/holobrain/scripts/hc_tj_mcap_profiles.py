@@ -17,10 +17,29 @@
 """Recording and camera contracts for the HoloBrain MCAP converter."""
 
 from __future__ import annotations
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
-__all__ = ["CameraProfile", "RobotProfile", "ROBOT_PROFILES"]
+import numpy as np
+
+if __package__:
+    from .hc_tj_async_core import (  # noqa: TID252
+        parse_transform_stamped_extrinsics,
+    )
+else:
+    from hc_tj_async_core import parse_transform_stamped_extrinsics
+
+__all__ = [
+    "CameraProfile",
+    "RobotProfile",
+    "ROBOT_PROFILES",
+    "resolve_profile",
+]
+
+CAMERA_INFO = "sensor_msgs/msg/CameraInfo"
+TRANSFORM_STAMPED = "geometry_msgs/msg/TransformStamped"
 
 ARM_JOINT_NAMES = tuple(
     f"Joint{i}_{side}" for side in ("R", "L") for i in range(1, 8)
@@ -31,7 +50,9 @@ HOLOBRAIN_JOINT_NAMES = (
     *ARM_JOINT_NAMES[7:],
     "L_ban",
 )
-_X1_SOURCE_ORDER = ARM_JOINT_NAMES + ("leg_1", "leg_2", "zhi")
+_X1_WAIST_JOINTS = ("leg_1", "leg_2", "zhi")
+_X1_SOURCE_ORDER = ARM_JOINT_NAMES + _X1_WAIST_JOINTS
+_HEAD_CAMERA_INFO = "/observation/cameras/head/camera_info"
 _ASSETS = Path(__file__).resolve().parents[3] / "hc_assets"
 
 
@@ -42,6 +63,10 @@ class CameraProfile:
     The calibration JSON identifies the sensor by frame_id. The extrinsics
     JSON identifies its mechanical frame by pose_child. A finite calibration
     tolerance selects per-image samples. None requires episode-wide constants.
+    json_fallback describes independently upgraded intrinsic and pose streams.
+    When both intrinsic topics exist the primary one takes precedence.
+    stamped_pose maps a ROS transform and optional measured waist positions
+    to a 4x4 matrix from camera coordinates to the robot reference frame.
     """
 
     column: str
@@ -53,6 +78,18 @@ class CameraProfile:
     extrinsics: str
     calibration_tolerance_ns: int | None = None
     stored_topics: tuple[str, str] | None = None
+    calibration_type: str = "std_msgs/msg/String"
+    stamped_pose: (
+        Callable[[Any, tuple[float, ...] | None], np.ndarray] | None
+    ) = None
+    json_fallback: CameraProfile | None = None
+
+    @property
+    def extrinsics_type(self) -> str:
+        """Return the recorded ROS type for the configured pose decoder."""
+        return (
+            TRANSFORM_STAMPED if self.stamped_pose else "std_msgs/msg/String"
+        )
 
     @property
     def columns(self) -> tuple[str, str]:
@@ -71,7 +108,10 @@ class RobotProfile:
 
     State/action orders enforce exact legacy layouts when given. Otherwise
     select the fourteen arm joints by name. Hand topic names are ordered
-    right, left to match the two binary channels of the output.
+    right, left to match the two binary channels of the output. A binary hand
+    joint can supply the output when the side-specific joint is absent.
+    waist_joints are the measured FK inputs for poses recorded in waist_parent.
+    auxiliary_topics may coexist with the required streams and are not read.
     """
 
     name: str
@@ -89,6 +129,11 @@ class RobotProfile:
     singleton_hands: bool = False
     right_hand_joint: str = "R_ban"
     left_hand_joint: str = "L_ban"
+    binary_hand_joint: str | None = None
+    continuous_hand_joint: str | None = None
+    waist_joints: tuple[str, ...] = ()
+    waist_parent: str | None = None
+    auxiliary_topics: tuple[str, ...] = ()
 
     @property
     def topic_types(self) -> dict[str, str]:
@@ -109,12 +154,8 @@ class RobotProfile:
                     "sensor_msgs/msg/CompressedImage",
                 )
             )
-            topics.update(
-                dict.fromkeys(
-                    (camera.calibration, camera.extrinsics),
-                    "std_msgs/msg/String",
-                )
-            )
+            topics[camera.calibration] = camera.calibration_type
+            topics[camera.extrinsics] = camera.extrinsics_type
         return topics
 
 
@@ -142,8 +183,8 @@ _IO_HEAD = CameraProfile(
     extrinsics="/io_teleop/camera_head/extrinsics",
 )
 
-X1 = RobotProfile(
-    name="X1",
+X1_OLD = RobotProfile(
+    name="X1_old",
     robot_name="hc_tj",
     urdf=_ASSETS / "hc_tj_description/urdf/hc_tj_robot.urdf",
     reference_frame="zhi_Link",
@@ -158,9 +199,11 @@ X1 = RobotProfile(
     right_hand="/action/right_hand/joint_states",
     left_hand="/action/left_hand/joint_states",
     state_order=_X1_SOURCE_ORDER,
+    binary_hand_joint="gripper_bin",
+    continuous_hand_joint="gripper",
 )
 X1_IO = replace(
-    X1,
+    X1_OLD,
     name="X1_io",
     cameras=(_IO_HEAD,),
     joint_state="io_teleop/joint_states",
@@ -169,18 +212,114 @@ X1_IO = replace(
     left_hand="/io_teleop/joint_cmd_finger_left",
     command_order=_X1_SOURCE_ORDER,
     singleton_hands=True,
+    binary_hand_joint=None,
+    continuous_hand_joint=None,
     legacy_io_cdr=True,
 )
 X1L = replace(
-    X1,
+    X1_OLD,
     name="X1L",
     robot_name="X1L",
     urdf=_ASSETS / "X1L.SLDASM/urdf/X1L.SLDASM.urdf",
     reference_frame="QG_Link",
+    auxiliary_topics=(_HEAD_CAMERA_INFO,),
     cameras=tuple(
         _observation_camera(column, dynamic=True)
         for column in ("head", "left_wrist", "right_wrist")
     ),
     state_order=None,
+    binary_hand_joint=None,
+    continuous_hand_joint=None,
 )
-ROBOT_PROFILES = {profile.name: profile for profile in (X1_IO, X1, X1L)}
+
+
+def _x1_camera_to_robot(
+    message: Any, waist_positions: tuple[float, ...] | None
+) -> np.ndarray:
+    """Map head camera coordinates into zhi_Link using the measured waist."""
+    return np.linalg.inv(
+        parse_transform_stamped_extrinsics(
+            message, waist_positions=waist_positions
+        )
+    )
+
+
+_OLD_HEAD = X1_OLD.cameras[0]
+_X1_HEAD = replace(
+    _OLD_HEAD,
+    calibration=_HEAD_CAMERA_INFO,
+    calibration_type=CAMERA_INFO,
+    stamped_pose=_x1_camera_to_robot,
+    json_fallback=_OLD_HEAD,
+)
+X1 = replace(
+    X1_OLD,
+    name="X1",
+    cameras=(_X1_HEAD,),
+    waist_joints=_X1_WAIST_JOINTS,
+    waist_parent="base_link",
+)
+ROBOT_PROFILES = {p.name: p for p in (X1_IO, X1_OLD, X1, X1L)}
+
+
+def resolve_profile(
+    topic_types: dict[str, set[str]], robot_type: str
+) -> RobotProfile:
+    """Select a recording layout by topic names and normalized ROS types.
+
+    Auto prefers the smallest compatible layout and the native camera format
+    over a fallback. An explicit profile still requires compatible channels.
+    Missing streams and invalid types are diagnosed by converter preflight.
+    """
+    known = set().union(*(p.topic_types for p in ROBOT_PROFILES.values()))
+    recognized = known.intersection(topic_types)
+    for profile in ROBOT_PROFILES.values():
+        # An incomplete wrist namespace must trigger multi-camera validation.
+        for camera in profile.cameras[1:]:
+            prefix = camera.calibration.rsplit("/", 1)[0] + "/"
+            if any(topic.startswith(prefix) for topic in topic_types):
+                recognized.add(camera.calibration)
+    if not recognized:
+        raise ValueError(
+            "No recognized robot topics; required MCAP topics are missing"
+        )
+
+    candidates = []
+    for profile in ROBOT_PROFILES.values():
+        if robot_type not in ("auto", profile.name):
+            continue
+        cameras = []
+        ignored = set(profile.auxiliary_topics)
+        fallbacks = 0
+        for camera in profile.cameras:
+            if old := camera.json_fallback:
+                if camera.calibration in topic_types:
+                    ignored.add(old.calibration)
+                elif old.calibration in topic_types:
+                    camera = replace(
+                        camera,
+                        calibration=old.calibration,
+                        calibration_type=old.calibration_type,
+                    )
+                    fallbacks += 1
+                if topic_types.get(camera.extrinsics) == {old.extrinsics_type}:
+                    camera = replace(camera, stamped_pose=old.stamped_pose)
+                    fallbacks += 1
+            cameras.append(camera)
+        bound = replace(profile, cameras=tuple(cameras))
+        expected = bound.topic_types
+        if recognized - ignored <= expected.keys():
+            wrong_types = sum(
+                topic_types[t] != {kind}
+                for t, kind in expected.items()
+                if t in topic_types
+            )
+            candidates.append(((wrong_types, len(expected), fallbacks), bound))
+    if not candidates:
+        if robot_type != "auto":
+            raise ValueError(
+                f"Topics conflict with requested {robot_type}: "
+                f"{sorted(recognized)}"
+            )
+        raise ValueError(f"Mixed MCAP topic layouts: {sorted(recognized)}")
+    return min(candidates, key=lambda item: item[0])[1]

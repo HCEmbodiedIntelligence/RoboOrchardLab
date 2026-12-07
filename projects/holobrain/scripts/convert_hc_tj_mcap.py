@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-r"""Convert X1_io, X1 and X1L ROS 2 MCAP recordings to HoloBrain RODatasets.
+r"""Convert profiled ROS 2 MCAP recordings to HoloBrain RODatasets.
 
 在 holobrain 环境中，从仓库根目录进入 projects/holobrain 后运行以下示例。
 请将输入路径和任务指令换成实际值。同一次转换的所有 episode 共用一条指令。
@@ -33,7 +33,9 @@ r"""Convert X1_io, X1 and X1L ROS 2 MCAP recordings to HoloBrain RODatasets.
       --output ./data/arrow_dataset/x1l \
       --instruction "用左手抓起桌上的物体"
 
---input 可接多个文件或目录，每个 .mcap 对应一个 episode。X1_io 和 X1
+默认按录包的主题和消息类型识别机型，也可通过 --robot-type 指定。
+X1 使用 CameraInfo 或 TransformStamped；旧 JSON 头部相机布局识别为 X1_old。
+--input 可接多个文件或目录，每个 .mcap 对应一个 episode。X1_io、X1_old 和 X1
 可以混转；X1L 相机列不同，需单独转换。完成后查看输出目录中的
 conversion_report.json，核对识别的机型、有效帧数及丢帧原因。
 """
@@ -56,6 +58,7 @@ import cv2
 import datasets as hg_datasets
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation
 
 from robo_orchard_lab.dataset.datatypes import (
     BatchCameraDataEncoded,
@@ -80,8 +83,12 @@ from robo_orchard_lab.dataset.robot.packaging import (
 if __package__:
     # Also support importing scripts.convert_hc_tj_mcap from the project.
     from . import hc_tj_mcap_profiles as profiles  # noqa: TID252
+    from .hc_tj_async_core import (  # noqa: TID252
+        parse_camera_info_msg,
+    )
 else:  # Direct invocation of scripts/convert_hc_tj_mcap.py.
     import hc_tj_mcap_profiles as profiles
+    from hc_tj_async_core import parse_camera_info_msg
 
 __all__ = ["convert_hc_tj_mcap", "main"]
 
@@ -119,6 +126,7 @@ class _JointSample:
     position: np.ndarray
     velocity: np.ndarray
     effort: np.ndarray
+    waist: tuple[float, ...] = ()
 
 
 @dataclass(slots=True)
@@ -374,9 +382,12 @@ def _parse_joint_sample(
     message: Any,
     timestamp_ns: int,
     topic: str,
-    exact_order: tuple[str, ...] | None,
+    profile: profiles.RobotProfile,
 ) -> _JointSample:
-    """Validate the source arrays and project both arms into training order."""
+    """Project arm states and retain the measured waist for camera FK."""
+    measured = topic == profile.joint_state
+    exact_order = profile.state_order if measured else profile.command_order
+    waist_joints = profile.waist_joints if measured else ()
     indices = _joint_indices(
         message, topic, profiles.ARM_JOINT_NAMES, exact_order
     )
@@ -389,21 +400,46 @@ def _parse_joint_sample(
             raise ValueError(f"{topic} contains non-finite joint values")
         return result
 
+    waist = tuple(
+        float(message.position[message.name.index(name)])
+        for name in waist_joints
+    )
+    if not all(math.isfinite(v) for v in waist):
+        raise ValueError(f"{topic} contains non-finite waist positions")
     return _JointSample(
         timestamp_ns,
         select(message.position),
         select(message.velocity),
         select(message.effort),
+        waist,
     )
 
 
 def _parse_finger_sample(
-    message: Any, timestamp_ns: int, topic: str, name: str, *, singleton: bool
+    message: Any,
+    timestamp_ns: int,
+    topic: str,
+    profile: profiles.RobotProfile,
 ) -> _FingerSample:
-    """Read a binary hand command by name, including legacy singleton hands."""
-    (index,) = _joint_indices(
-        message, topic, (name,), (name,) if singleton else None
+    """Validate the hand arrays and select the binary command by name."""
+    name = (
+        profile.right_hand_joint
+        if topic == profile.right_hand
+        else profile.left_hand_joint
     )
+    selected = (name,)
+    if name not in message.name and profile.binary_hand_joint:
+        selected = (profile.binary_hand_joint,)
+        continuous = profile.continuous_hand_joint
+        if continuous and continuous in message.name:
+            selected += (continuous,)
+    index, *extra = _joint_indices(
+        message, topic, selected, (name,) if profile.singleton_hands else None
+    )
+    if extra and not 0 <= float(message.position[extra[0]]) <= 1:
+        raise ValueError(
+            f"{topic} gripper continuous value must be finite in [0, 1]"
+        )
     position = float(message.position[index])
     if position not in (0.0, 1.0):
         raise ValueError(
@@ -430,8 +466,20 @@ def _finite_vector(value: Any, length: int, field: str) -> np.ndarray:
 
 
 def _parse_calibration(
-    value: dict[str, Any], timestamp_ns: int, camera: profiles.CameraProfile
+    message: Any, timestamp_ns: int, camera: profiles.CameraProfile
 ) -> _Calibration:
+    if camera.calibration_type == profiles.CAMERA_INFO:
+        intrinsic = parse_camera_info_msg(message)[:3, :3].astype(np.float32)
+        distortion = np.zeros(5, dtype=np.float32)
+        coefficients = message.d[:5]
+        distortion[: len(coefficients)] = coefficients
+        return _Calibration(
+            timestamp_ns,
+            intrinsic,
+            distortion,
+            (message.height, message.width),
+        )
+    value = _json_object(message, camera.calibration)
     if value["schema"] != "hc_camera_calibration/v1":
         raise ValueError("unsupported schema")
     if value["camera"] != camera.frame_id:
@@ -531,20 +579,74 @@ def _parse_image(
     return _CompressedSample(timestamp_ns, data, decoded.shape[:2])
 
 
+def _resolve_stamped_poses(
+    samples: list[tuple[int, Any]],
+    states: list[_JointSample],
+    profile: profiles.RobotProfile,
+    camera: profiles.CameraProfile,
+) -> tuple[list[_CameraPose], float]:
+    """Express recorded camera poses in the robot reference frame.
+
+    States must be sorted by sensor time. Base-relative measurements use
+    the nearest measured waist configuration before checking pose constancy.
+    The recording topic identifies the camera across firmware frame aliases.
+    """
+    if camera.stamped_pose is None:
+        raise ValueError(f"{camera.extrinsics} has no stamped pose decoder")
+    state_times = [state.timestamp_ns for state in states]
+    poses = []
+    atol = 1e-6
+    for stamp, message in sorted(samples, key=lambda item: item[0]):
+        try:
+            waist = None
+            if message.header.frame_id.strip() == profile.waist_parent:
+                state, _ = _nearest_sample(
+                    states, state_times, stamp, prefer_later=True
+                )
+                waist = state.waist
+                atol = 1e-4
+            camera_to_robot = camera.stamped_pose(message, waist)
+            rotation = Rotation.from_matrix(camera_to_robot[:3, :3])
+            poses.append(
+                _CameraPose(
+                    stamp,
+                    camera_to_robot[:3, 3].astype(np.float32),
+                    rotation.as_quat()[[3, 0, 1, 2]].astype(np.float32),
+                )
+            )
+        except ValueError as error:
+            raise ValueError(
+                f"{camera.extrinsics} at {stamp}: {error}"
+            ) from error
+    return poses, atol
+
+
 def _check_static_camera(
-    streams: dict[str, list[Any]], camera: profiles.CameraProfile
+    streams: dict[str, list[Any]],
+    camera: profiles.CameraProfile,
+    *,
+    pose_atol: float = 1e-7,
 ) -> None:
     """Require a constant calibration and pose for a fixed camera."""
     calibrations = streams[camera.calibration]
     first = calibrations[0]
+    intrinsic_atol = (
+        1e-6 if camera.calibration_type == profiles.CAMERA_INFO else 1e-7
+    )
     for current in calibrations[1:]:
         if (
             current.image_hw != first.image_hw
             or not np.allclose(
-                current.intrinsic_mat, first.intrinsic_mat, rtol=0, atol=1e-7
+                current.intrinsic_mat,
+                first.intrinsic_mat,
+                rtol=0,
+                atol=intrinsic_atol,
             )
             or not np.allclose(
-                current.distortion, first.distortion, rtol=0, atol=1e-7
+                current.distortion,
+                first.distortion,
+                rtol=0,
+                atol=intrinsic_atol,
             )
         ):
             raise ValueError(
@@ -553,10 +655,14 @@ def _check_static_camera(
     poses = streams[camera.extrinsics]
     pose = poses[0]
     for current in poses[1:]:
-        if not np.allclose(pose.xyz, current.xyz, rtol=0, atol=1e-7) or not (
-            np.allclose(pose.quat_wxyz, current.quat_wxyz, rtol=0, atol=1e-7)
+        if not np.allclose(
+            pose.xyz, current.xyz, rtol=0, atol=pose_atol
+        ) or not (
+            np.allclose(
+                pose.quat_wxyz, current.quat_wxyz, rtol=0, atol=pose_atol
+            )
             or np.allclose(
-                pose.quat_wxyz, -current.quat_wxyz, rtol=0, atol=1e-7
+                pose.quat_wxyz, -current.quat_wxyz, rtol=0, atol=pose_atol
             )
         ):
             raise ValueError(f"{camera.extrinsics} changes within the episode")
@@ -565,42 +671,6 @@ def _check_static_camera(
             raise ValueError(
                 f"{topic} image shape differs from {camera.calibration}"
             )
-
-
-def _detect_profile(
-    topics: set[str], robot_type: str
-) -> profiles.RobotProfile:
-    """Select the smallest layout covering the recognized topics."""
-    known = set().union(
-        *(profile.topic_types for profile in profiles.ROBOT_PROFILES.values())
-    )
-    recognized = topics & known
-    # A partial wrist namespace must still trigger multi-camera validation.
-    for profile in profiles.ROBOT_PROFILES.values():
-        for camera in profile.cameras[1:]:
-            prefix = camera.calibration.rsplit("/", 1)[0] + "/"
-            if any(topic.startswith(prefix) for topic in topics):
-                recognized.add(camera.calibration)
-    if not recognized:
-        raise ValueError(
-            "No recognized robot topics; required MCAP topics are missing"
-        )
-    candidates = [
-        profile
-        for profile in profiles.ROBOT_PROFILES.values()
-        if recognized <= profile.topic_types.keys()
-    ]
-    if not candidates:
-        raise ValueError(f"Mixed MCAP topic layouts: {sorted(recognized)}")
-    if robot_type == "auto":
-        return min(candidates, key=lambda profile: len(profile.topic_types))
-    requested = profiles.ROBOT_PROFILES[robot_type]
-    if requested not in candidates:
-        raise ValueError(
-            f"Topics conflict with requested {robot_type}: "
-            f"{sorted(recognized - requested.topic_types.keys())}"
-        )
-    return requested
 
 
 def _validate_connections(
@@ -641,6 +711,7 @@ def _load_source(
             camera.extrinsics,
         )
     }
+    transforms: dict[str, list[tuple[int, Any]]] = {}
     command_tails = hand_tails = 0
     with AnyReader([read_path]) as reader:
         _validate_connections(reader.connections, profile)
@@ -661,35 +732,30 @@ def _load_source(
                 )
                 timestamp_ns = _header_timestamp_ns(message, log_time_ns)
                 if hand:
-                    name = (
-                        profile.right_hand_joint
-                        if topic == profile.right_hand
-                        else profile.left_hand_joint
-                    )
                     sample = _parse_finger_sample(
-                        message,
-                        timestamp_ns,
-                        topic,
-                        name,
-                        singleton=profile.singleton_hands,
+                        message, timestamp_ns, topic, profile
                     )
                     hand_tails += trimmed
                 elif topic in (profile.joint_state, profile.joint_command):
-                    order = (
-                        profile.state_order
-                        if topic == profile.joint_state
-                        else profile.command_order
-                    )
                     sample = _parse_joint_sample(
-                        message, timestamp_ns, topic, order
+                        message, timestamp_ns, topic, profile
                     )
                     command_tails += trimmed
                 else:
                     camera = camera_by_topic[topic]
                     if topic == camera.calibration:
                         sample = _parse_calibration(
-                            _json_object(message, topic), timestamp_ns, camera
+                            message, timestamp_ns, camera
                         )
+                    elif (
+                        topic == camera.extrinsics
+                        and camera.stamped_pose is not None
+                    ):
+                        # Resolve poses once all waist states are available.
+                        transforms.setdefault(topic, []).append(
+                            (timestamp_ns, message)
+                        )
+                        continue
                     elif topic == camera.extrinsics:
                         sample = _parse_pose(
                             _json_object(message, topic),
@@ -716,12 +782,18 @@ def _load_source(
                     f"{topic} at {log_time_ns}: {error}"
                 ) from error
     for topic, series in streams.items():
-        if not series:
-            raise ValueError(f"Required topic {topic} has no messages")
-        series.sort(key=lambda sample: sample.timestamp_ns)
+        if topic not in transforms:
+            if not series:
+                raise ValueError(f"Required topic {topic} has no messages")
+            series.sort(key=lambda sample: sample.timestamp_ns)
     for camera in profile.cameras:
+        pose_atol = 1e-7
+        if samples := transforms.get(camera.extrinsics):
+            streams[camera.extrinsics], pose_atol = _resolve_stamped_poses(
+                samples, streams[profile.joint_state], profile, camera
+            )
         if camera.calibration_tolerance_ns is None:
-            _check_static_camera(streams, camera)
+            _check_static_camera(streams, camera, pose_atol=pose_atol)
     return _ParsedSource(
         profile,
         streams,
@@ -732,8 +804,13 @@ def _load_source(
 
 
 def _nearest_sample(
-    samples: Sequence[Any], timestamps: Sequence[int], target_ns: int
+    samples: Sequence[Any],
+    timestamps: Sequence[int],
+    target_ns: int,
+    *,
+    prefer_later: bool = False,
 ) -> tuple[Any, int]:
+    """Match sensor time. Equidistant waist FK selects the later state."""
     index = bisect.bisect_left(timestamps, target_ns)
     candidates = []
     if index < len(samples):
@@ -746,7 +823,7 @@ def _nearest_sample(
         candidates,
         key=lambda candidate: (
             abs(timestamps[candidate] - target_ns),
-            timestamps[candidate],
+            -timestamps[candidate] if prefer_later else timestamps[candidate],
         ),
     )
     return samples[selected], abs(timestamps[selected] - target_ns)
@@ -1157,6 +1234,51 @@ class _HcTjEpisodeCollection:
             )
 
 
+def _preflight_sources(
+    source_paths: list[Path], robot_type: str, recover_truncated: bool
+) -> dict[Path, profiles.RobotProfile]:
+    """Resolve and validate every recording before creating the dataset."""
+    try:
+        from rosbags.highlevel import AnyReader
+    except ImportError as error:
+        raise RuntimeError(
+            "rosbags is required; install the holobrain_0 optional extra"
+        ) from error
+
+    sources = {}
+    for path in source_paths:
+        profile_name = robot_type
+        try:
+            with (
+                _readable_mcap_path(path, recover_truncated) as (read_path, _),
+                AnyReader([read_path]) as reader,
+            ):
+                topic_types: dict[str, set[str]] = {}
+                for connection in reader.connections:
+                    topic_types.setdefault(connection.topic, set()).add(
+                        _normalize_msgtype(connection.msgtype)
+                    )
+                profile = profiles.resolve_profile(topic_types, robot_type)
+                profile_name = profile.name
+                _validate_connections(reader.connections, profile)
+        except ValueError as error:
+            raise ValueError(f"{path} ({profile_name}): {error}") from error
+        sources[path] = profile
+    first = sources[source_paths[0]]
+    if any(
+        tuple(c.column for c in profile.cameras)
+        != tuple(c.column for c in first.cameras)
+        for profile in sources.values()
+    ):
+        files = ", ".join(
+            f"{path} ({profile.name})" for path, profile in sources.items()
+        )
+        raise ValueError(
+            f"Incompatible camera columns; convert separately: {files}"
+        )
+    return sources
+
+
 def convert_hc_tj_mcap(
     *,
     input_path: str | Path | Sequence[str | Path],
@@ -1173,7 +1295,7 @@ def convert_hc_tj_mcap(
     The ``joints`` and ``actions`` columns use a 16-axis per-arm layout:
     ``Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban``. The two
     ``*_ban`` positions are synchronized binary end-effector states.
-    X1_io and X1 share the legacy head-camera schema and may be combined.
+    X1_io, X1_old, and X1 share a head-camera schema and may be combined.
     Convert X1L separately to store head and both wrist RGB-D cameras with
     per-image intrinsics and poses relative to QG_Link.
 
@@ -1182,7 +1304,8 @@ def convert_hc_tj_mcap(
             sequence of either. Inputs are read-only and never rewritten.
         output_path: Local destination directory for the RODataset.
         urdf_path: Optional override for the URDF stored with each episode.
-        robot_type: Auto-detect per file ("auto"), or require X1_io, X1 or X1L.
+        robot_type: Auto-detect per file ("auto"), or require one of the
+            registered robot profiles.
         task_name: Stable task identifier.
         instruction: Natural-language instruction used for training.
         recover_truncated: Keep complete top-level MCAP records and ignore the
@@ -1220,41 +1343,8 @@ def convert_hc_tj_mcap(
             f"The dataset path '{destination}' already exists. "
             "Use force_overwrite=True to replace it."
         )
-    try:
-        from rosbags.highlevel import AnyReader
-    except ImportError as error:
-        raise RuntimeError(
-            "rosbags is required; install the holobrain_0 optional extra"
-        ) from error
-
-    sources = {}
-    for path in source_paths:
-        profile_name = robot_type
-        try:
-            with (
-                _readable_mcap_path(path, recover_truncated) as (read_path, _),
-                AnyReader([read_path]) as reader,
-            ):
-                profile = _detect_profile(
-                    {c.topic for c in reader.connections}, robot_type
-                )
-                profile_name = profile.name
-                _validate_connections(reader.connections, profile)
-        except ValueError as error:
-            raise ValueError(f"{path} ({profile_name}): {error}") from error
-        sources[path] = profile
+    sources = _preflight_sources(source_paths, robot_type, recover_truncated)
     first = sources[source_paths[0]]
-    if any(
-        tuple(c.column for c in profile.cameras)
-        != tuple(c.column for c in first.cameras)
-        for profile in sources.values()
-    ):
-        files = ", ".join(
-            f"{path} ({profile.name})" for path, profile in sources.items()
-        )
-        raise ValueError(
-            f"Incompatible camera columns; convert separately: {files}"
-        )
     urdf_contents = {
         profile: (robot_path or profile.urdf).read_text(encoding="utf-8")
         for profile in set(sources.values())
@@ -1310,7 +1400,7 @@ def convert_hc_tj_mcap(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Convert X1_io, X1 or X1L MCAPs to HoloBrain RODataset."
+        description="Convert profiled ROS 2 MCAPs to a HoloBrain RODataset."
     )
     parser.add_argument(
         "--input",
