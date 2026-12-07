@@ -1230,6 +1230,7 @@ def _ros_node_class():
                         f"Suppressed observation request failed: {error}"
                     )
             if self._future is not None and self._future.done():
+                # future 是用来组包并发送请求的
                 future, self._future = self._future, None
                 future_window = self._future_window
                 try:

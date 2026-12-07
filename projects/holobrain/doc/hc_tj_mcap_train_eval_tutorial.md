@@ -18,19 +18,16 @@ limitations under the License.
 
 # hc_tj：从 MCAP 到 HoloBrain 训练与离线推理
 
-本文给出一条最短可复现链路：将一个或多个 hc_tj MCAP 转成 HoloBrain
-RODataset，启动训练，再用训练得到的 checkpoint 对指定 episode 做离线推理评测。
+第 3 节介绍 X1_io、X1 和 X1L 的 MCAP 转换。第 4、5 节使用现有单头相机训练配置，适用于 X1_io 和 X1。
 
 ## 1. 数据约定
 
 - 一个 MCAP 文件对应一个 episode。
-- 手臂状态来自 `joint_states`，监督动作来自 `joint_cmd`；左右末端开合状态
-  分别来自 `joint_cmd_finger_right` 和 `joint_cmd_finger_left`。
+- X1_io 从 `io_teleop/joint_states` 和 `io_teleop/joint_cmd` 读取手臂状态和动作，从 `/io_teleop/joint_cmd_finger_right` 和 `/io_teleop/joint_cmd_finger_left` 读取双手开合。前两个 topic 在录制中没有前导斜杠。
+- X1 和 X1L 从 `/observation/joint_states` 和 `/action/joint_states` 读取手臂状态和动作，分别从 `/action/right_hand/joint_states` 和 `/action/left_hand/joint_states` 读取右手和左手。
 - 保留双臂与末端共 16 维，顺序为右臂 `Joint1_R..Joint7_R, R_ban`，
   再到左臂 `Joint1_L..Joint7_L, L_ban`；末端值 0 表示打开，1 表示闭合。
-- 训练相机只有头部相机 `head`，包含 RGB 和对齐深度。
-- 双臂 FK、相机外参和投影统一使用 `zhi_Link` 参考坐标系。
-- 必须使用 hc_tj 自身的 URDF，不能替换成 Agilex 或其他机器人的 URDF。
+- X1_io 和 X1 输出 `head`、`head_depth`，相机位姿以 `zhi_Link` 为参考系。X1L 额外输出 `left_wrist`、`left_wrist_depth`、`right_wrist`、`right_wrist_depth`，三台相机的位姿均以 `QG_Link` 为参考系。各路深度图均应已配准到本路 RGB。
 
 相关实现：
 
@@ -49,47 +46,44 @@ configs/config_holobrain_qwen_hc_tj.py
 conda activate holobrain
 
 export REPO_ROOT="$(pwd)"
-export MCAP_DIR="<包含一个或多个 .mcap 文件的目录>"
+export MCAP_DIR="<X1_io 或 X1 录制目录的绝对路径>"
 export QWEN_DIR="<Qwen2.5-VL-3B-Instruct 本地目录>"
 export PRETRAIN_CKPT="<HoloBrain Qwen 预训练 model.safetensors>"
 
 cd "${REPO_ROOT}/projects/holobrain"
 ```
 
-离线运行要求 `QWEN_DIR` 和 `PRETRAIN_CKPT` 已经存在于本机。
+转换使用安装了 `rosbags` 和本项目依赖的 `holobrain` 环境。`QWEN_DIR` 和 `PRETRAIN_CKPT` 用于后续训练。
 
 ## 3. 将 MCAP 转为 RODataset
 
 ### 3.1 转换一个或多个 episode
 
-`--input` 支持文件、多个文件或目录；目录会递归查找小写 `.mcap` 文件。
-每个 MCAP 会写成一个独立 episode：
+以下命令均在 `projects/holobrain` 下运行。`--input` 后可列出一个或多个文件或目录，目录会递归查找小写 `.mcap` 文件。每次转换的所有 episode 共用同一个 `--task-name`（默认 `hc_tj`）和必填的 `--instruction`，请按实际录制任务填写指令。
+
+**X1_io 和 X1** 可放在同一批次中。默认按每个文件的 topic 自动识别机型，下面的输出目录与后续训练示例一致。
 
 ```bash
 python scripts/convert_hc_tj_mcap.py \
   --input "${MCAP_DIR}" \
   --output ./data/arrow_dataset/hc_tj \
-  --urdf ../../hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf \
-  --task-name hc_tj \
-  --instruction "<与轨迹一致的自然语言任务指令>" \
-  --recover-truncated
+  --instruction "用左手抓起桌上的物体"
 ```
 
-参数说明：
+**X1L** 需要单独转换，使用独立输出目录。把 `--input` 换成一个文件即可只转换一个 episode。
 
-- `--instruction` 必填，并会作为训练语言指令写入每一帧。
-- `--recover-truncated` 只抢救完整 MCAP record，忽略损坏尾部，不修改源文件。
-- 输出目录已存在时，确认需要替换后增加 `--force-overwrite`。
-- 如果 MCAP 正常闭合，可以省略 `--recover-truncated`。
+```bash
+python scripts/convert_hc_tj_mcap.py \
+  --robot-type X1L --input ./data/mcap/x1l \
+  --output ./data/arrow_dataset/x1l \
+  --instruction "用左手抓起桌上的物体"
+```
 
-转换器以 RGB 时间戳为基准，最近邻同步深度、状态和动作。默认最大误差为：
+- `--robot-type` 可取 `auto`（默认）、`X1_io`、`X1`、`X1L`。显式指定机型时会校验输入布局。
+- 默认 URDF 位于仓库根目录的 `hc_assets/` 下。X1_io、X1 使用 `hc_tj_description/urdf/hc_tj_robot.urdf`，X1L 使用 `X1L.SLDASM/urdf/X1L.SLDASM.urdf`。若文件放在其他位置，可用 `--urdf /path/to/robot.urdf` 指定本批次的模型。
+- 文件未正常闭合或尾部截断时，可加 `--recover-truncated` 从完整记录恢复，源文件保持原样。目标目录已存在时，只有加 `--force-overwrite` 才会在转换成功后替换原数据集。
 
-- 深度 50 ms；
-- `joint_states` 20 ms；
-- `joint_cmd` 20 ms；
-- 左右 `joint_cmd_finger_*` 150 ms。
-
-超限帧会被丢弃并记录在报告中。
+每张头部 RGB 对应一个候选帧。手臂状态和动作与头部 RGB 的最近邻容差为 20 ms，双手为 150 ms。每台相机的深度与本路 RGB 的容差为 50 ms。X1_io 和 X1 在整个 episode 内复用固定头部的内外参，因此 2 Hz 标定也可用于高帧率图像。X1L 的腕部 RGB 与头部 RGB 的容差为 50 ms，三路相机的内外参分别按各自 RGB 或深度图像的实际时间匹配，容差为 20 ms。任一必需流超限就丢弃该候选帧。[多机型转换设计](hc_tj_mcap_converter_design.md)
 
 ### 3.2 检查转换结果
 
@@ -104,18 +98,17 @@ data/arrow_dataset/hc_tj/
 └── *.arrow
 ```
 
-快速检查：
+查看刚生成的数据集报告。检查 X1L 时，将路径中的 `hc_tj` 替换为 `x1l`。
 
 ```bash
-python own_test/test_hc_tj_ro_dataset.py
+python -m json.tool ./data/arrow_dataset/hc_tj/conversion_report.json
 ```
 
 重点查看 `conversion_report.json` 中的：
 
 - `episode_count` 和 `total_frames`；
-- 每个 episode 的源 MCAP、SHA-256 和输出帧数；
-- `recovery` 是否发生尾部恢复；
-- 各话题消息数、同步误差和丢帧原因。
+- `episodes` 中每项的 `robot_type`、`source.path`、`source.sha256` 和 `recovery.recovered`；
+- 每个 episode 的 `frames.output_frames`、`frames.dropped_by_reason` 和 `frames.nearest_neighbor_error_ms`，可用于定位导致丢帧的数据流。
 
 ## 4. 启动训练
 
