@@ -30,9 +30,12 @@ import pytest
 from projects.holobrain.scripts import hc_tj_async_client as client
 from projects.holobrain.scripts.hc_tj_async_core import (
     CONTROL_JOINT_NAMES,
+    LEFT_HAND_JOINT_NAMES,
+    RIGHT_HAND_JOINT_NAMES,
     base_to_zhi_transform,
     gripper_hand_command,
     hand_command,
+    hand_command_with_binary,
     parse_camera_info_msg,
     parse_transform_stamped_extrinsics,
 )
@@ -238,6 +241,16 @@ def test_core_camera_info_and_gripper_command() -> None:
     names, pos = gripper_hand_command(-0.2)
     np.testing.assert_allclose(pos, [0.0, 0.0])
 
+    r_names, r_pos = hand_command_with_binary("right", 0.5)
+    assert r_names == (*RIGHT_HAND_JOINT_NAMES, "gripper_bin")
+    assert len(r_pos) == 11 and r_pos[-1] == 1.0
+    _, base_r = hand_command("right", 0.5)
+    np.testing.assert_allclose(r_pos[:10], base_r)
+
+    l_names, l_pos = hand_command_with_binary("left", 0.49)
+    assert l_names == (*LEFT_HAND_JOINT_NAMES, "gripper_bin")
+    assert len(l_pos) == 11 and l_pos[-1] == 0.0
+
 
 def test_convert_camera_info_and_moving_waist_extrinsics() -> None:
     msgs = [_make_camera_info(), _make_camera_info()]
@@ -293,7 +306,34 @@ def test_convert_camera_info_and_moving_waist_extrinsics() -> None:
         conv._parse_transform_stamped_extrinsics(extrinsics_samples, joint_states)
 
 
-def test_convert_finger_adapter_supports_gripper_and_legacy_rban() -> None:
+def test_convert_finger_adapter_supports_fingers_gripper_and_legacy_rban() -> None:
+    right_names, right_pos = hand_command_with_binary("right", 0.65)
+    fingers_msg = _FakeJointState(
+        name=list(right_names),
+        position=right_pos.copy(),
+    )
+    norm_fingers = conv._October2026Adapter.normalize(
+        fingers_msg, conv.RIGHT_FINGER_COMMAND_TOPIC
+    )
+    assert norm_fingers.name == ["gripper_bin"]
+    sample_fingers = conv._parse_finger_sample(
+        norm_fingers, 100, conv.RIGHT_FINGER_COMMAND_TOPIC, "R_ban"
+    )
+    assert sample_fingers.position == 1.0
+
+    left_names, left_pos = hand_command_with_binary("left", 0.25)
+    norm_left = conv._October2026Adapter.normalize(
+        _FakeJointState(name=list(left_names), position=left_pos.copy()),
+        conv.LEFT_FINGER_COMMAND_TOPIC,
+    )
+    assert norm_left.name == ["gripper_bin"]
+    assert (
+        conv._parse_finger_sample(
+            norm_left, 100, conv.LEFT_FINGER_COMMAND_TOPIC, "L_ban"
+        ).position
+        == 0.0
+    )
+
     gripper_msg = _FakeJointState(
         name=["gripper", "gripper_bin"],
         position=np.array([0.82, 1.0], dtype=np.float64),
@@ -490,7 +530,7 @@ def test_client_config_defaults_and_cli_options(
     assert cfg.calibration_topic == "/observation/cameras/head/camera_info"
     assert cfg.extrinsics_topic == "/observation/cameras/head/extrinsics"
     assert cfg.extrinsics_format == "transform_stamped"
-    assert cfg.hand_command_mode == "gripper"
+    assert cfg.hand_command_mode == "fingers_with_bin"
 
     with pytest.raises(ValueError, match="extrinsics_format"):
         client.HcTjAsyncClientConfig(
@@ -527,7 +567,7 @@ def test_client_config_defaults_and_cli_options(
     parsed = client._parse_args()
     assert parsed.calibration_topic == "/observation/cameras/head/camera_info"
     assert parsed.extrinsics_format == "transform_stamped"
-    assert parsed.hand_command_mode == "gripper"
+    assert parsed.hand_command_mode == "fingers_with_bin"
 
 
 def test_observation_buffer_camera_info_and_base_link_extrinsics() -> None:
@@ -586,10 +626,12 @@ def test_client_node_subscribes_new_spec_and_publishes_gripper_only(
 
     right_msg = node.publishers[cfg.right_hand_topic].messages[-1]
     left_msg = node.publishers[cfg.left_hand_topic].messages[-1]
-    assert right_msg.name == ["gripper", "gripper_bin"]
-    np.testing.assert_allclose(right_msg.position, [0.85, 1.0])
-    assert left_msg.name == ["gripper", "gripper_bin"]
-    np.testing.assert_allclose(left_msg.position, [0.25, 0.0])
+    exp_r_names, exp_r_pos = hand_command_with_binary("right", 0.85)
+    exp_l_names, exp_l_pos = hand_command_with_binary("left", 0.25)
+    assert right_msg.name == list(exp_r_names)
+    np.testing.assert_allclose(right_msg.position, exp_r_pos)
+    assert left_msg.name == list(exp_l_names)
+    np.testing.assert_allclose(left_msg.position, exp_l_pos)
 
     # Legacy mode preserves 10-finger + R_ban/L_ban output for compatibility.
     legacy_cfg = replace(

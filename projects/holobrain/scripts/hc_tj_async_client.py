@@ -53,6 +53,7 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     arm_actions,
     gripper_hand_command,
     hand_command,
+    hand_command_with_binary,
     load_arm_joint_limits,
     measured_hand_closures,
     nearest_timed_value,
@@ -156,7 +157,7 @@ class HcTjAsyncClientConfig:
     calibration_topic: str = "/observation/cameras/head/camera_info"
     extrinsics_topic: str = "/observation/cameras/head/extrinsics"
     extrinsics_format: str = "transform_stamped"
-    hand_command_mode: str = "gripper"
+    hand_command_mode: str = "fingers_with_bin"
     joint_state_topic: str = "/observation/joint_states"
     joint_command_topic: str = "/hc_teleop/joint_cmd"
     right_hand_topic: str = "/hc_teleop/joint_cmd_finger_right"
@@ -216,9 +217,9 @@ class HcTjAsyncClientConfig:
             raise ValueError(
                 "extrinsics_format must be 'transform_stamped' or 'json'"
             )
-        if self.hand_command_mode not in ("gripper", "legacy_fingers"):
+        if self.hand_command_mode not in ("fingers_with_bin", "gripper", "legacy_fingers"):
             raise ValueError(
-                "hand_command_mode must be 'gripper' or 'legacy_fingers'"
+                "hand_command_mode must be 'fingers_with_bin', 'gripper', or 'legacy_fingers'"
             )
 
 
@@ -1763,7 +1764,13 @@ def _ros_node_class():
                 ):
                     hand_message = JointState()
                     hand_message.header.stamp = joint_message.header.stamp
-                    if self.config.hand_command_mode == "gripper":
+                    if self.config.hand_command_mode == "fingers_with_bin":
+                        names, positions = hand_command_with_binary(
+                            side, float(closure)
+                        )
+                        hand_message.name = list(names)
+                        hand_message.position = positions.tolist()
+                    elif self.config.hand_command_mode == "gripper":
                         names, positions = gripper_hand_command(float(closure))
                         hand_message.name = list(names)
                         hand_message.position = positions.tolist()
@@ -1865,8 +1872,8 @@ def _parse_args() -> HcTjAsyncClientConfig:
     )
     parser.add_argument(
         "--hand-command-mode",
-        choices=("gripper", "legacy_fingers"),
-        default="gripper",
+        choices=("fingers_with_bin", "gripper", "legacy_fingers"),
+        default="fingers_with_bin",
     )
     return HcTjAsyncClientConfig(**vars(parser.parse_args()))
 

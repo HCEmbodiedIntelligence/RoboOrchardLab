@@ -48,6 +48,7 @@ __all__ = [
     "base_to_zhi_transform",
     "gripper_hand_command",
     "hand_command",
+    "hand_command_with_binary",
     "interpolate_actions",
     "load_arm_joint_limits",
     "measured_hand_closures",
@@ -506,6 +507,20 @@ def hand_command(
             LEFT_HAND_OPEN + value * (LEFT_HAND_CLOSED - LEFT_HAND_OPEN)
         )
     raise ValueError("side must be 'right' or 'left'")
+
+
+def hand_command_with_binary(
+    side: str, closure: float, *, threshold: float = 0.5
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Map closure to 10 continuous finger joints plus binary ``gripper_bin``."""
+    if not math.isfinite(closure):
+        raise ValueError("hand closure must be finite")
+    clipped = float(np.clip(closure, 0.0, 1.0))
+    names, positions = hand_command(side, clipped)
+    return (
+        (*names, "gripper_bin"),
+        np.append(positions, float(clipped >= threshold)),
+    )
 
 
 def load_arm_joint_limits(
