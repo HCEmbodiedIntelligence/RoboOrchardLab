@@ -26,6 +26,8 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
+from pathlib import Path
 import socket
 import struct
 import time
@@ -35,6 +37,30 @@ __all__ = ["main"]
 _NTP_EPOCH = 2_208_988_800
 _MAX_OFFSET_S = 0.010
 _MAX_RTT_S = 0.020
+_DEFAULT_SERVER = "192.168.8.7"
+
+
+def _default_server() -> str:
+    """Resolve default robot NTP IP from env or ~/.config/holobrain/network.env."""
+    for key in ("HC_TJ_ROBOT_IP", "HC_TJ_NTP_SERVER"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    env_file = Path(
+        os.environ.get("HC_TJ_NETWORK_ENV")
+        or (Path.home() / ".config" / "holobrain" / "network.env")
+    ).expanduser()
+    if env_file.is_file():
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key.strip() == "HC_TJ_ROBOT_IP":
+                cleaned = value.strip().strip("'\"")
+                if cleaned:
+                    return cleaned
+    return _DEFAULT_SERVER
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         int: Zero on success, one on timeout; argparse rejects bad arguments.
     """
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", default="192.168.2.33")
+    parser.add_argument("--server", default=_default_server())
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args(argv)
     try:

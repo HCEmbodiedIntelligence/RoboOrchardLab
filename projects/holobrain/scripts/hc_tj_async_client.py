@@ -51,12 +51,16 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ArmCommandLimiter,
     TimedValue,
     arm_actions,
+    gripper_hand_command,
     hand_command,
+    hand_command_with_binary,
     load_arm_joint_limits,
     measured_hand_closures,
     nearest_timed_value,
     parse_camera_calibration,
+    parse_camera_info_msg,
     parse_robot_camera_extrinsics,
+    parse_transform_stamped_extrinsics,
     sample_actions,
     trim_elapsed_actions,
     validate_action_chunk,
@@ -150,8 +154,10 @@ class HcTjAsyncClientConfig:
     latency_ewma_alpha: float = 0.2
     color_topic: str = "/observation/cameras/head/color/compressed"
     depth_topic: str = "/observation/cameras/head/depth/compressed"
-    calibration_topic: str = "/observation/cameras/head/calibration"
+    calibration_topic: str = "/observation/cameras/head/camera_info"
     extrinsics_topic: str = "/observation/cameras/head/extrinsics"
+    extrinsics_format: str = "transform_stamped"
+    hand_command_mode: str = "fingers_with_bin"
     joint_state_topic: str = "/observation/joint_states"
     joint_command_topic: str = "/hc_teleop/joint_cmd"
     right_hand_topic: str = "/hc_teleop/joint_cmd_finger_right"
@@ -207,6 +213,14 @@ class HcTjAsyncClientConfig:
             raise ValueError("first_point_jump_rad must be positive")
         if not 0 < self.latency_ewma_alpha <= 1:
             raise ValueError("latency_ewma_alpha must be in (0, 1]")
+        if self.extrinsics_format not in ("transform_stamped", "json"):
+            raise ValueError(
+                "extrinsics_format must be 'transform_stamped' or 'json'"
+            )
+        if self.hand_command_mode not in ("fingers_with_bin", "gripper", "legacy_fingers"):
+            raise ValueError(
+                "hand_command_mode must be 'fingers_with_bin', 'gripper', or 'legacy_fingers'"
+            )
 
 
 class ObservationBuffer:
@@ -219,6 +233,7 @@ class ObservationBuffer:
         self._joints: deque[TimedValue] = deque(maxlen=capacity)
         self._intrinsic_mat: np.ndarray | None = None
         self._zhi_to_eye_mat: np.ndarray | None = None
+        self._extrinsics_transform: Any | None = None
 
     def add_color(self, timestamp_ns: int, data: bytes) -> None:
         """Cache one JPEG payload under its message timestamp."""
@@ -250,11 +265,38 @@ class ObservationBuffer:
         with self._lock:
             self._intrinsic_mat = value
 
+    def set_camera_info(self, message: Any) -> None:
+        """Validate and atomically replace the intrinsic matrix from CameraInfo."""
+        value = parse_camera_info_msg(message)
+        with self._lock:
+            self._intrinsic_mat = value
+
     def set_extrinsics(self, payload: str) -> None:
         """Validate and atomically replace the static zhi-to-eye transform."""
         value = parse_robot_camera_extrinsics(payload)
         with self._lock:
             self._zhi_to_eye_mat = value
+            self._extrinsics_transform = None
+
+    def set_extrinsics_transform(self, message: Any) -> None:
+        """Validate and cache a TransformStamped extrinsics message."""
+        frame_id = str(
+            getattr(getattr(message, "header", None), "frame_id", "")
+        ).strip()
+        if frame_id == "zhi_Link":
+            value = parse_transform_stamped_extrinsics(message)
+            with self._lock:
+                self._zhi_to_eye_mat = value
+                self._extrinsics_transform = None
+        elif frame_id == "base_link":
+            parse_transform_stamped_extrinsics(
+                message, waist_positions=(0.0, 0.0, 0.0)
+            )
+            with self._lock:
+                self._extrinsics_transform = message
+                self._zhi_to_eye_mat = None
+        else:
+            parse_transform_stamped_extrinsics(message)
 
     def synchronized(
         self,
@@ -264,7 +306,10 @@ class ObservationBuffer:
             if (
                 not self._colors
                 or self._intrinsic_mat is None
-                or self._zhi_to_eye_mat is None
+                or (
+                    self._zhi_to_eye_mat is None
+                    and self._extrinsics_transform is None
+                )
             ):
                 raise ValueError(
                     "color, calibration, or extrinsics are unavailable"
@@ -282,12 +327,20 @@ class ObservationBuffer:
                 20_000_000,
                 stream_name="joints",
             )
+            if self._extrinsics_transform is not None:
+                waist = tuple(float(v) for v in joints.value[14:17])
+                zhi_to_eye = parse_transform_stamped_extrinsics(
+                    self._extrinsics_transform,
+                    waist_positions=waist,
+                )
+            else:
+                zhi_to_eye = self._zhi_to_eye_mat.copy()
             return (
                 color,
                 depth,
                 joints,
                 self._intrinsic_mat.copy(),
-                self._zhi_to_eye_mat.copy(),
+                zhi_to_eye,
             )
 
     def latest_joints(self) -> TimedValue:
@@ -473,8 +526,15 @@ def _ros_node_class():
             QoSProfile,
             ReliabilityPolicy,
         )
+        import sensor_msgs.msg as _sensor_msgs_msg
         from sensor_msgs.msg import CompressedImage, JointState
         from std_msgs.msg import String
+
+        CameraInfo = getattr(_sensor_msgs_msg, "CameraInfo", None)
+        try:
+            from geometry_msgs.msg import TransformStamped
+        except ImportError:
+            TransformStamped = None
     except ImportError as error:
         raise RuntimeError(
             "HC-TJ client requires a sourced ROS 2 environment with rclpy, "
@@ -607,12 +667,38 @@ def _ros_node_class():
                 self._on_joints,
                 joint_feedback_qos,
             )
-            self.create_subscription(
-                String, config.calibration_topic, self._on_calibration, latched
-            )
-            self.create_subscription(
-                String, config.extrinsics_topic, self._on_extrinsics, latched
-            )
+            if config.calibration_topic.endswith("/camera_info"):
+                if CameraInfo is None:
+                    raise RuntimeError(
+                        "sensor_msgs.msg.CameraInfo is required for "
+                        f"{config.calibration_topic}"
+                    )
+                self.create_subscription(
+                    CameraInfo,
+                    config.calibration_topic,
+                    self._on_camera_info,
+                    latched,
+                )
+            else:
+                self.create_subscription(
+                    String, config.calibration_topic, self._on_calibration, latched
+                )
+            if config.extrinsics_format == "transform_stamped":
+                if TransformStamped is None:
+                    raise RuntimeError(
+                        "geometry_msgs.msg.TransformStamped is required for "
+                        "extrinsics_format='transform_stamped'"
+                    )
+                self.create_subscription(
+                    TransformStamped,
+                    config.extrinsics_topic,
+                    self._on_extrinsics_transform,
+                    latched,
+                )
+            else:
+                self.create_subscription(
+                    String, config.extrinsics_topic, self._on_extrinsics, latched
+                )
 
             self._command_qos = latest_best_effort
             if config.robot_interface is RobotInterface.MOTION:
@@ -1075,10 +1161,22 @@ def _ros_node_class():
             except (json.JSONDecodeError, ValueError) as error:
                 self._latch_fault(str(error))
 
+        def _on_camera_info(self, message: Any) -> None:
+            try:
+                self.observations.set_camera_info(message)
+            except ValueError as error:
+                self._latch_fault(str(error))
+
         def _on_extrinsics(self, message: Any) -> None:
             try:
                 self.observations.set_extrinsics(message.data)
             except (json.JSONDecodeError, ValueError) as error:
+                self._latch_fault(str(error))
+
+        def _on_extrinsics_transform(self, message: Any) -> None:
+            try:
+                self.observations.set_extrinsics_transform(message)
+            except ValueError as error:
                 self._latch_fault(str(error))
 
         def _remaining_actions(self, now: float) -> np.ndarray | None:
@@ -1620,9 +1718,12 @@ def _ros_node_class():
                         message.name, message.position = list(names), positions
                         self._motion_publishers[topic].publish(message)
                 else:
-                    if action is not None:
-                        # Match ordinary X1 teleop: virtual angle in the
-                        # combined action, binary state on each hand topic.
+                    if (
+                        action is not None
+                        and self.config.hand_command_mode == "legacy_fingers"
+                    ):
+                        # Match legacy X1 teleop: virtual angle in the
+                        # combined action when legacy_fingers mode is enabled.
                         step = 3.5 / self.config.control_hz
                         for name, closure in (
                             ("R_ban", action[7]),
@@ -1661,15 +1762,26 @@ def _ros_node_class():
                     ("right", action[7], self._right_hand_publisher),
                     ("left", action[15], self._left_hand_publisher),
                 ):
-                    names, positions = hand_command(side, float(closure))
                     hand_message = JointState()
                     hand_message.header.stamp = joint_message.header.stamp
-                    hand_message.name = list(names)
-                    hand_message.position = positions.tolist()
-                    hand_message.name.append(
-                        "R_ban" if side == "right" else "L_ban"
-                    )
-                    hand_message.position.append(float(closure >= 0.5))
+                    if self.config.hand_command_mode == "fingers_with_bin":
+                        names, positions = hand_command_with_binary(
+                            side, float(closure)
+                        )
+                        hand_message.name = list(names)
+                        hand_message.position = positions.tolist()
+                    elif self.config.hand_command_mode == "gripper":
+                        names, positions = gripper_hand_command(float(closure))
+                        hand_message.name = list(names)
+                        hand_message.position = positions.tolist()
+                    else:
+                        names, positions = hand_command(side, float(closure))
+                        hand_message.name = list(names)
+                        hand_message.position = positions.tolist()
+                        hand_message.name.append(
+                            "R_ban" if side == "right" else "L_ban"
+                        )
+                        hand_message.position.append(float(closure >= 0.5))
                     publisher.publish(hand_message)
                 with self._lock:
                     # Estimate hand input from the last published command.
@@ -1745,7 +1857,7 @@ def _parse_args() -> HcTjAsyncClientConfig:
     for name, default in (
         ("color-topic", "/observation/cameras/head/color/compressed"),
         ("depth-topic", "/observation/cameras/head/depth/compressed"),
-        ("calibration-topic", "/observation/cameras/head/calibration"),
+        ("calibration-topic", "/observation/cameras/head/camera_info"),
         ("extrinsics-topic", "/observation/cameras/head/extrinsics"),
         ("joint-state-topic", "/observation/joint_states"),
         ("joint-command-topic", "/hc_teleop/joint_cmd"),
@@ -1753,6 +1865,16 @@ def _parse_args() -> HcTjAsyncClientConfig:
         ("left-hand-topic", "/hc_teleop/joint_cmd_finger_left"),
     ):
         parser.add_argument(f"--{name}", default=default)
+    parser.add_argument(
+        "--extrinsics-format",
+        choices=("transform_stamped", "json"),
+        default="transform_stamped",
+    )
+    parser.add_argument(
+        "--hand-command-mode",
+        choices=("fingers_with_bin", "gripper", "legacy_fingers"),
+        default="fingers_with_bin",
+    )
     return HcTjAsyncClientConfig(**vars(parser.parse_args()))
 
 
