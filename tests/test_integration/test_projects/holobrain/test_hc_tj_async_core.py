@@ -15,7 +15,6 @@
 # permissions and limitations under the License.
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -52,9 +51,9 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     validate_inference_request,
     validate_inference_response,
 )
+from projects.holobrain.scripts.hc_tj_mcap_profiles import X1_REAL
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
-URDF_PATH = REPOSITORY_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
+URDF_PATH = X1_REAL.urdf
 
 
 def _request_kwargs() -> dict:
@@ -486,22 +485,26 @@ class TestObservationAndConfiguration:
         )
         assert config.enable_control is False
         assert config.camera_timeout_s == 1.0
-        assert config.color_topic == (
+        assert config.robot_profile.cameras[0].color == (
             "/observation/cameras/head/color/compressed"
         )
-        assert config.depth_topic == (
+        assert config.robot_profile.cameras[0].depth == (
             "/observation/cameras/head/depth/compressed"
         )
-        assert config.calibration_topic == (
-            "/observation/cameras/head/calibration"
+        assert config.robot_profile.cameras[0].calibration == (
+            "/observation/cameras/head/camera_info"
         )
-        assert config.extrinsics_topic == (
+        assert config.robot_profile.cameras[0].extrinsics == (
             "/observation/cameras/head/extrinsics"
         )
-        assert config.joint_state_topic == "/observation/joint_states"
-        assert config.joint_command_topic == "/hc_teleop/joint_cmd"
-        assert config.right_hand_topic == ("/hc_teleop/joint_cmd_finger_right")
-        assert config.left_hand_topic == ("/hc_teleop/joint_cmd_finger_left")
+        assert config.robot_profile.joint_state == "/observation/joint_states"
+        assert config.robot_profile.joint_command == "/hc_teleop/joint_cmd"
+        assert config.robot_profile.right_hand == (
+            "/hc_teleop/joint_cmd_finger_right"
+        )
+        assert config.robot_profile.left_hand == (
+            "/hc_teleop/joint_cmd_finger_left"
+        )
 
     def test_state_timeout_boundary(self):
         assert not _state_is_stale(10.25, 10.0, 0.25)

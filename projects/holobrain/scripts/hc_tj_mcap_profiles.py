@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""Recording and camera contracts for the HoloBrain MCAP converter."""
+"""Robot and camera topic profiles for HoloBrain recording and control."""
 
 from __future__ import annotations
 from collections.abc import Callable
@@ -26,15 +26,21 @@ import numpy as np
 
 if __package__:
     from .hc_tj_async_core import (  # noqa: TID252
+        HAND_BINARY_JOINT_NAME,
         parse_transform_stamped_extrinsics,
     )
 else:
-    from hc_tj_async_core import parse_transform_stamped_extrinsics
+    from hc_tj_async_core import (
+        HAND_BINARY_JOINT_NAME,
+        parse_transform_stamped_extrinsics,
+    )
 
 __all__ = [
     "CameraProfile",
+    "LIVE_ROBOT_PROFILES",
     "RobotProfile",
     "ROBOT_PROFILES",
+    "X1_REAL",
     "resolve_profile",
 ]
 
@@ -104,7 +110,7 @@ class CameraProfile:
 
 @dataclass(frozen=True, slots=True)
 class RobotProfile:
-    """Declare one recording layout. The first camera anchors frame time.
+    """Declare a robot topic layout. The first camera anchors frame time.
 
     State/action orders enforce exact legacy layouts when given. Otherwise
     select the fourteen arm joints by name. Hand topic names are ordered
@@ -112,6 +118,7 @@ class RobotProfile:
     joint can supply the output when the side-specific joint is absent.
     waist_joints are the measured FK inputs for poses recorded in waist_parent.
     auxiliary_topics may coexist with the required streams and are not read.
+    Hand feedback and robot info are live-only subscriptions.
     """
 
     name: str
@@ -134,17 +141,19 @@ class RobotProfile:
     waist_joints: tuple[str, ...] = ()
     waist_parent: str | None = None
     auxiliary_topics: tuple[str, ...] = ()
+    hand_state: str = "/observation/hands/joint_states"
+    robot_info: str = "/status/robot/info"
+
+    @property
+    def command_topics(self) -> tuple[str, str, str]:
+        """Return command topics in body, right hand, left hand order."""
+        return self.joint_command, self.right_hand, self.left_hand
 
     @property
     def topic_types(self) -> dict[str, str]:
         """Return required source topics and ROS types for preflight."""
         topics = dict.fromkeys(
-            (
-                self.joint_state,
-                self.joint_command,
-                self.right_hand,
-                self.left_hand,
-            ),
+            (self.joint_state, *self.command_topics),
             "sensor_msgs/msg/JointState",
         )
         for camera in self.cameras:
@@ -199,7 +208,8 @@ X1_OLD = RobotProfile(
     right_hand="/action/right_hand/joint_states",
     left_hand="/action/left_hand/joint_states",
     state_order=_X1_SOURCE_ORDER,
-    binary_hand_joint="gripper_bin",
+    binary_hand_joint=HAND_BINARY_JOINT_NAME,
+    # Earlier recordings can include a continuous gripper field.
     continuous_hand_joint="gripper",
 )
 X1_IO = replace(
@@ -260,6 +270,15 @@ X1 = replace(
     waist_parent="base_link",
 )
 ROBOT_PROFILES = {p.name: p for p in (X1_IO, X1_OLD, X1, X1L)}
+
+X1_REAL = replace(
+    X1,
+    name="X1_REAL",
+    joint_command="/hc_teleop/joint_cmd",
+    right_hand="/hc_teleop/joint_cmd_finger_right",
+    left_hand="/hc_teleop/joint_cmd_finger_left",
+)
+LIVE_ROBOT_PROFILES = {X1_REAL.name: X1_REAL}
 
 
 def resolve_profile(

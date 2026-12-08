@@ -49,24 +49,29 @@ cd ~/workspace/RoboOrchardLab
 
 旧命令 `start_hc_tj_http_local.sh` 保留为兼容入口，会直接转到上述 ROS 2 启动脚本。
 
-客户端直接订阅：
+启动脚本选择 `--robot-type X1_REAL`，客户端从该 profile 读取观测和控制话题。
+直接启动客户端时也默认使用 `X1_REAL`。部署使用自定义 URDF 时可设置
+`HC_TJ_URDF_PATH`。省略时优先使用已有的部署 URDF，再使用 profile 的 URDF。
+
+真机直连的观测话题包括：
 
 - `/observation/cameras/head/color/compressed`
 - `/observation/cameras/head/depth/compressed`
-- `/observation/cameras/head/calibration`
+- `/observation/cameras/head/camera_info`
 - `/observation/cameras/head/extrinsics`
 - `/observation/joint_states`
-- `/observation/hands/joint_states`
-- `/status/control/ownership`
+
+启动脚本通过 `--ownership-topic /status/control/ownership` 指定 DAgger 的控制权状态订阅。
+Motion 后端另外订阅
+`/observation/hands/joint_states` 和 `/status/robot/info`。
 
 模型可以在未授权时持续计算，但动作只有在 Dashboard 开启程序控制、所有权状态为
 `AUTO/grant/motion` 且控制心跳有效时才会送入中间件。启动和重连不会自动授权。
 
-legacy 客户端通过 `/hc_teleop/joint_cmd_finger_right` 和对应的左手话题，
-分别发送该手 10 个手指关节的位置目标。开启 DAgger 时，每条右手命令再追加
-`R_ban`，每条左手命令再追加 `L_ban`，形成各侧 11 项消息。标签按模型开合量
-`>= 0.5` 记为 1，否则记为 0，与 `convert_hc_tj_mcap.py` 的手部输入格式一致。
-此修改适用于重启客户端后新录制的数据。
+legacy 客户端在普通推理和 DAgger 中都通过 `/hc_teleop/joint_cmd_finger_right`
+和对应的左手话题发送每侧 10 个手指目标角，末尾附带 `gripper_bin`。
+模型开合量达到 0.5 时标签取 1，否则取 0。更新自定义启动命令时可直接删去
+`--hand-command-mode` 及其取值。
 
 启动脚本的 `runtime/holobrain_ros/client_*.log`
 每秒输出一次 `[motion-diag]`。`counts.right_hand_close_ticks` 和
@@ -74,9 +79,9 @@ legacy 客户端通过 `/hc_teleop/joint_cmd_finger_right` 和对应的左手话
 缺省表示 0。实际执行情况可对照同一时段 HC 仲裁后的 `/action/right_hand/joint_states`
 和实测反馈 `/observation/hands/joint_states`。
 
-双手的 `R_ban`、`L_ban` 可在 `/action/joint_states` 中按名字查看。若 MCAP
-要求在同一条右手消息中保存两个开合标签，应在录制器按时间戳合并左右手标签，
-只修改写入 MCAP 的消息副本。
+录制 X1 MCAP 时，`convert_hc_tj_mcap.py` 从左右手各自的
+`/action/{right_hand,left_hand}/joint_states` 读取二值标签。检查录制消息
+是否包含每侧的 `gripper_bin`。历史录制也可使用该侧的 `R_ban` 或 `L_ban`。
 
 ## UDP 缓冲调优
 

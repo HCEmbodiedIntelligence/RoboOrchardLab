@@ -50,7 +50,7 @@ set -u
 
 PYTHON="${HC_TJ_PYTHON:-/home/hc-em-lap/miniforge3/envs/holobrain/bin/python}"
 MODEL_DIR="${HC_TJ_MODEL_DIR:-/home/hc-em-lap/workspace/weights/holobrain/261130_export/model/}"
-URDF_PATH="${HC_TJ_URDF_PATH:-${REPOSITORY_ROOT}/projects/holobrain/assets/hc_tj_robot.urdf}"
+URDF_ARGS=()
 INFERENCE_PORT="${HC_TJ_INFERENCE_PORT:-2000}"
 INSTRUCTION="${*:-${HC_TJ_INSTRUCTION:-grasp red snack}}"
 RUNTIME_DIR="${REPOSITORY_ROOT}/runtime/holobrain_ros"
@@ -91,7 +91,10 @@ if [[ -z "${INFERENCE_PREFIX}" ]]; then
     INFERENCE_PREFIX="dev_test"
   fi
 fi
-[[ -f "${URDF_PATH}" ]] || { echo "[local-launcher] 找不到机器人 URDF: ${URDF_PATH}" >&2; exit 2; }
+if [[ -n "${HC_TJ_URDF_PATH:-}" ]]; then
+  [[ -f "${HC_TJ_URDF_PATH}" ]] || { echo "[local-launcher] 找不到机器人 URDF: ${HC_TJ_URDF_PATH}" >&2; exit 2; }
+  URDF_ARGS=(--urdf-path "${HC_TJ_URDF_PATH}")
+fi
 mkdir -p -- "${RUNTIME_DIR}"
 
 PREPARE_ARGS=(prepare --output "${RUNTIME_DDS_PROFILE}" --shell)
@@ -135,7 +138,7 @@ fi
 chmod 600 "${TOKEN_FILE}"
 echo "[local-launcher] Robot=${HC_TJ_ROBOT_IP} Local=${HC_TJ_LOCAL_IP} (${HC_TJ_WIRED_IFACE}) ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
 echo "[local-launcher] DDS=${FASTRTPS_DEFAULT_PROFILES_FILE}"
-echo "[local-launcher] 直接订阅 /observation/cameras/head/*、关节和手部反馈。"
+echo "[local-launcher] 使用 X1_REAL 机器人配置读取观测和控制话题。"
 echo "[local-launcher] 检查机器人有线时钟（${HC_TJ_ROBOT_IP}）：连续 2 秒偏差不超过 10 ms。"
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_clock_check.py" \
   --server "${HC_TJ_ROBOT_IP}"
@@ -174,25 +177,18 @@ echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步（
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
+# 每侧手部命令固定为 10 个手指目标角和 gripper_bin。
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_async_client.py" \
+  --robot-type X1_REAL \
   --server-url "http://127.0.0.1:${INFERENCE_PORT}/holobrain/hc_tj_async/v2" \
   --instruction "${INSTRUCTION}" \
-  --urdf-path "${URDF_PATH}" \
+  "${URDF_ARGS[@]}" \
   --depth-units-per-meter "${HC_TJ_DEPTH_UNITS_PER_METER:-1000}" \
   --control-token "${HC_TJ_CONTROL_TOKEN}" \
   --inference-hz "${HC_TJ_INFERENCE_HZ:-30.0}" \
   --control-hz "${HC_TJ_CONTROL_HZ:-30.0}" \
-  --color-topic /observation/cameras/head/color/compressed \
-  --depth-topic /observation/cameras/head/depth/compressed \
-  --calibration-topic /observation/cameras/head/camera_info \
-  --extrinsics-topic /observation/cameras/head/extrinsics \
-  --joint-state-topic /observation/joint_states \
-  --hand-state-topic /observation/hands/joint_states \
-  --ownership-topic /status/control/ownership \
-  --joint-command-topic /hc_teleop/joint_cmd \
-  --right-hand-topic /hc_teleop/joint_cmd_finger_right \
-  --left-hand-topic /hc_teleop/joint_cmd_finger_left \
   --first-point-jump-rad "${HC_TJ_FIRST_POINT_JUMP_RAD:-2.0}" \
   --state-timeout-s "${HC_TJ_STATE_TIMEOUT_S:-0.6}" \
+  --ownership-topic /status/control/ownership \
   --enable-dagger \
   --enable-control 2>&1 | tee "${CLIENT_LOG}"

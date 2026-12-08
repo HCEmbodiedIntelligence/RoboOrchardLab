@@ -34,11 +34,15 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     LEFT_HAND_JOINT_NAMES,
     RIGHT_HAND_JOINT_NAMES,
     base_to_zhi_transform,
-    gripper_hand_command,
     hand_command,
     hand_command_with_binary,
     parse_camera_info_msg,
     parse_transform_stamped_extrinsics,
+)
+from projects.holobrain.scripts.hc_tj_mcap_profiles import X1, X1_REAL
+from projects.holobrain.scripts.replay_hc_tj_async import _replay_robot_profile
+from projects.holobrain.scripts.simulate_hc_tj_async_e2e import (
+    SimulationState,
 )
 
 
@@ -218,7 +222,7 @@ def test_core_base_to_zhi_and_transform_stamped_round_trip() -> None:
         )
 
 
-def test_core_camera_info_and_gripper_command() -> None:
+def test_core_camera_info_and_finger_command() -> None:
     intrinsic = parse_camera_info_msg(_make_camera_info())
     expected = np.eye(4, dtype=np.float64)
     expected[0, 0], expected[1, 1] = 610.0, 611.0
@@ -227,17 +231,6 @@ def test_core_camera_info_and_gripper_command() -> None:
 
     with pytest.raises(ValueError, match="CameraInfo"):
         parse_camera_info_msg(_make_camera_info(fx=0.0))
-
-    names, pos = gripper_hand_command(0.49)
-    assert names == ("gripper", "gripper_bin")
-    np.testing.assert_allclose(pos, [0.49, 0.0])
-
-    names, pos = gripper_hand_command(1.3)
-    assert names == ("gripper", "gripper_bin")
-    np.testing.assert_allclose(pos, [1.0, 1.0])
-
-    names, pos = gripper_hand_command(-0.2)
-    np.testing.assert_allclose(pos, [0.0, 0.0])
 
     r_names, r_pos = hand_command_with_binary("right", 0.5)
     assert r_names == (*RIGHT_HAND_JOINT_NAMES, "gripper_bin")
@@ -520,6 +513,25 @@ def fake_ros(monkeypatch: pytest.MonkeyPatch):
         node.destroy_node()
 
 
+def test_live_profile_only_changes_command_topics() -> None:
+    assert X1_REAL.command_topics == (
+        "/hc_teleop/joint_cmd",
+        "/hc_teleop/joint_cmd_finger_right",
+        "/hc_teleop/joint_cmd_finger_left",
+    )
+    assert (
+        replace(
+            X1_REAL,
+            name=X1.name,
+            joint_command=X1.joint_command,
+            right_hand=X1.right_hand,
+            left_hand=X1.left_hand,
+        )
+        == X1
+    )
+    assert X1_REAL.name not in conv.profiles.ROBOT_PROFILES
+
+
 def test_client_config_defaults_and_cli_options(
     urdf_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -529,47 +541,43 @@ def test_client_config_defaults_and_cli_options(
         urdf_path=urdf_file,
         depth_units_per_meter=1000,
     )
-    assert cfg.calibration_topic == "/observation/cameras/head/camera_info"
-    assert cfg.extrinsics_topic == "/observation/cameras/head/extrinsics"
-    assert cfg.extrinsics_format == "transform_stamped"
-    assert cfg.hand_command_mode == "fingers_with_bin"
+    assert cfg.robot_profile is X1_REAL
 
-    with pytest.raises(ValueError, match="extrinsics_format"):
-        client.HcTjAsyncClientConfig(
-            server_url="http://localhost/holobrain/hc_tj_async/v1",
-            instruction="pick",
-            urdf_path=urdf_file,
-            depth_units_per_meter=1000,
-            extrinsics_format="bad",
-        )
-    with pytest.raises(ValueError, match="hand_command_mode"):
-        client.HcTjAsyncClientConfig(
-            server_url="http://localhost/holobrain/hc_tj_async/v1",
-            instruction="pick",
-            urdf_path=urdf_file,
-            depth_units_per_meter=1000,
-            hand_command_mode="bad",
-        )
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "hc_tj_async_client.py",
-            "--server-url",
-            "http://localhost/holobrain/hc_tj_async/v1",
-            "--instruction",
-            "pick",
-            "--urdf-path",
-            str(urdf_file),
-            "--depth-units-per-meter",
-            "1000",
-        ],
+    args = [
+        "hc_tj_async_client.py",
+        "--server-url",
+        cfg.server_url,
+        "--instruction",
+        cfg.instruction,
+        "--depth-units-per-meter",
+        "1000",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(client, "_REPOSITORY_ROOT", urdf_file.parent)
+    profile = replace(X1_REAL, urdf=urdf_file)
+    monkeypatch.setitem(client.LIVE_ROBOT_PROFILES, X1_REAL.name, profile)
+    default_config = client._parse_args()
+    assert default_config.robot_profile is profile
+    assert default_config.urdf_path == urdf_file
+    installed_urdf = (
+        urdf_file.parent / "projects/holobrain/assets/hc_tj_robot.urdf"
     )
-    parsed = client._parse_args()
-    assert parsed.calibration_topic == "/observation/cameras/head/camera_info"
-    assert parsed.extrinsics_format == "transform_stamped"
-    assert parsed.hand_command_mode == "fingers_with_bin"
+    installed_urdf.parent.mkdir(parents=True)
+    installed_urdf.write_text(urdf_file.read_text())
+    assert client._parse_args().urdf_path == installed_urdf
+    args.extend(("--robot-type", X1_REAL.name, "--urdf-path", str(urdf_file)))
+    assert client._parse_args().urdf_path == urdf_file
+
+    for flag, value in (
+        ("--hand-command-mode", "gripper"),
+        ("--hand-command-mode", "legacy_fingers"),
+        ("--joint-command-topic", "/custom/joint_cmd"),
+        ("--robot-type", "X1"),
+    ):
+        monkeypatch.setattr(sys, "argv", [*args, flag, value])
+        with pytest.raises(SystemExit) as error:
+            client._parse_args()
+        assert error.value.code == 2
 
 
 def test_observation_buffer_camera_info_and_base_link_extrinsics() -> None:
@@ -594,22 +602,33 @@ def test_observation_buffer_camera_info_and_base_link_extrinsics() -> None:
     )
 
 
-def test_client_node_subscribes_new_spec_and_publishes_gripper_only(
-    urdf_file: Path, fake_ros
+@pytest.mark.parametrize("live", [False, True])
+def test_client_node_binds_profile_and_publishes_finger_targets(
+    urdf_file: Path, fake_ros, live: bool
 ) -> None:
+    profile = X1_REAL if live else _replay_robot_profile("/isolated")
+    camera = profile.cameras[0]
     cfg = client.HcTjAsyncClientConfig(
         server_url="http://localhost/holobrain/hc_tj_async/v1",
         instruction="pick",
         urdf_path=urdf_file,
         depth_units_per_meter=1000,
         enable_control=True,
+        robot_profile=profile,
     )
     node = fake_ros.create(cfg)
-    assert node.subscriptions[cfg.calibration_topic][0] is fake_ros.CameraInfo
-    assert (
-        node.subscriptions[cfg.extrinsics_topic][0]
-        is fake_ros.TransformStamped
-    )
+    assert set(node.publishers) == set(profile.command_topics)
+    assert set(node.subscriptions) == {
+        camera.color,
+        camera.depth,
+        camera.calibration,
+        camera.extrinsics,
+        profile.joint_state,
+    }
+    calibration_type = fake_ros.CameraInfo if live else fake_ros.Message
+    extrinsics_type = fake_ros.TransformStamped if live else fake_ros.Message
+    assert node.subscriptions[camera.calibration][0] is calibration_type
+    assert node.subscriptions[camera.extrinsics][0] is extrinsics_type
 
     node._reset_complete = node._received_action_chunk = True
     q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
@@ -625,12 +644,11 @@ def test_client_node_subscribes_new_spec_and_publishes_gripper_only(
     node._control_tick()
 
     assert node.fault is None
-    combined = node.publishers[cfg.joint_command_topic].messages[-1]
+    combined = node.publishers[cfg.robot_profile.joint_command].messages[-1]
     assert combined.name == list(CONTROL_JOINT_NAMES)
-    assert "R_ban" not in combined.name and "L_ban" not in combined.name
 
-    right_msg = node.publishers[cfg.right_hand_topic].messages[-1]
-    left_msg = node.publishers[cfg.left_hand_topic].messages[-1]
+    right_msg = node.publishers[cfg.robot_profile.right_hand].messages[-1]
+    left_msg = node.publishers[cfg.robot_profile.left_hand].messages[-1]
     exp_r_names, exp_r_pos = hand_command_with_binary("right", 0.85)
     exp_l_names, exp_l_pos = hand_command_with_binary("left", 0.25)
     assert right_msg.name == list(exp_r_names)
@@ -638,26 +656,8 @@ def test_client_node_subscribes_new_spec_and_publishes_gripper_only(
     assert left_msg.name == list(exp_l_names)
     np.testing.assert_allclose(left_msg.position, exp_l_pos)
 
-    # Legacy mode preserves 10-finger + R_ban/L_ban output for compatibility.
-    legacy_cfg = replace(
-        cfg,
-        calibration_topic="/observation/cameras/head/calibration",
-        extrinsics_format="json",
-        hand_command_mode="legacy_fingers",
-    )
-    legacy_node = fake_ros.create(legacy_cfg)
-    legacy_node._reset_complete = legacy_node._received_action_chunk = True
-    legacy_node.limiter.reset(q[:14])
-    legacy_node.now_ns += 10_000_000
-    feedback_msg.header.stamp = legacy_node.get_clock().now().to_msg()
-    legacy_node._on_joints(feedback_msg)
-    legacy_node._native_actions = np.r_[q[:7], 0.85, q[7:14], 0.25][None, :]
-    legacy_node._native_started = time.monotonic()
-    legacy_node._control_tick()
-    assert legacy_node.publishers[legacy_cfg.joint_command_topic].messages[
-        -1
-    ].name == (list(CONTROL_JOINT_NAMES) + ["R_ban", "L_ban"])
-    expected_right_names, _ = hand_command("right", 0.85)
-    assert legacy_node.publishers[legacy_cfg.right_hand_topic].messages[
-        -1
-    ].name == (list(expected_right_names) + ["R_ban"])
+    simulation = SimulationState(q)
+    simulation.apply_hand_command("right", right_msg)
+    simulation.apply_hand_command("left", left_msg)
+    assert simulation.right_hand_closure == pytest.approx(0.85)
+    assert simulation.left_hand_closure == pytest.approx(0.25)

@@ -23,6 +23,7 @@ import math
 import sys
 import threading
 import time
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -39,15 +40,54 @@ from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HZ,
     CONTROL_JOINT_NAMES,
+    HAND_BINARY_JOINT_NAME,
     HC_TJ_JOINT_NAMES,
     LEFT_HAND_JOINT_NAMES,
     RIGHT_HAND_JOINT_NAMES,
+)
+from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
+    X1_OLD,
+    RobotProfile,
 )
 
 DEFAULT_DATASET_PATH = (
     REPOSITORY_ROOT / "projects/holobrain/data/arrow_dataset/hc_tj_260818_fix"
 )
 TOPIC_PREFIX = "/holobrain_hc_tj_replay"
+
+
+def _replay_robot_profile(prefix: str) -> RobotProfile:
+    """Bind replay's JSON camera streams and commands to isolated topics."""
+    camera = replace(
+        X1_OLD.cameras[0],
+        color=f"{prefix}/color",
+        depth=f"{prefix}/depth",
+        calibration=f"{prefix}/calibration",
+        extrinsics=f"{prefix}/extrinsics",
+    )
+    return replace(
+        X1_OLD,
+        cameras=(camera,),
+        joint_state=f"{prefix}/joint_states",
+        joint_command=f"{prefix}/joint_cmd",
+        right_hand=f"{prefix}/right_hand",
+        left_hand=f"{prefix}/left_hand",
+    )
+
+
+def _replay_topic_summary(profile: RobotProfile) -> dict[str, str]:
+    """Serialize resolved endpoints in the replay tools' JSON log format."""
+    camera = profile.cameras[0]
+    return {
+        "color_topic": camera.color,
+        "depth_topic": camera.depth,
+        "calibration_topic": camera.calibration,
+        "extrinsics_topic": camera.extrinsics,
+        "joint_state_topic": profile.joint_state,
+        "joint_command_topic": profile.joint_command,
+        "right_hand_topic": profile.right_hand,
+        "left_hand_topic": profile.left_hand,
+    }
 
 
 def _fake_server(port: int):
@@ -128,66 +168,56 @@ def run_replay(dataset_path: Path, port: int) -> None:
     rclpy.init()
     observer = Node("holobrain_hc_tj_replay_driver")
     reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+    hand_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
     latched = QoSProfile(
         depth=1,
         reliability=ReliabilityPolicy.RELIABLE,
         durability=DurabilityPolicy.TRANSIENT_LOCAL,
     )
-    topics = {
-        "color_topic": f"{TOPIC_PREFIX}/color",
-        "depth_topic": f"{TOPIC_PREFIX}/depth",
-        "calibration_topic": f"{TOPIC_PREFIX}/calibration",
-        "extrinsics_topic": f"{TOPIC_PREFIX}/extrinsics",
-        "joint_state_topic": f"{TOPIC_PREFIX}/joint_states",
-        "joint_command_topic": f"{TOPIC_PREFIX}/joint_cmd",
-        "right_hand_topic": f"{TOPIC_PREFIX}/right_hand",
-        "left_hand_topic": f"{TOPIC_PREFIX}/left_hand",
-    }
+    profile = _replay_robot_profile(TOPIC_PREFIX)
+    camera = profile.cameras[0]
     config = HcTjAsyncClientConfig(
         server_url=f"http://127.0.0.1:{port}/holobrain/hc_tj_async/v1",
         instruction=sample["text"],
-        urdf_path=(
-            REPOSITORY_ROOT
-            / "hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf"
-        ),
+        urdf_path=profile.urdf,
         depth_units_per_meter=1000,
         enable_control=True,
-        **topics,
+        robot_profile=profile,
     )
     client = _ros_node_class()(config)
     color_pub = observer.create_publisher(
-        CompressedImage, topics["color_topic"], reliable
+        CompressedImage, camera.color, reliable
     )
     depth_pub = observer.create_publisher(
-        CompressedImage, topics["depth_topic"], reliable
+        CompressedImage, camera.depth, reliable
     )
     joints_pub = observer.create_publisher(
-        JointState, topics["joint_state_topic"], reliable
+        JointState, profile.joint_state, reliable
     )
     calibration_pub = observer.create_publisher(
-        String, topics["calibration_topic"], latched
+        String, camera.calibration, latched
     )
     extrinsics_pub = observer.create_publisher(
-        String, topics["extrinsics_topic"], latched
+        String, camera.extrinsics, latched
     )
     received: dict[str, list] = {"joint": [], "right": [], "left": []}
     observer.create_subscription(
         JointState,
-        topics["joint_command_topic"],
+        profile.joint_command,
         lambda message: received["joint"].append((time.monotonic(), message)),
         reliable,
     )
     observer.create_subscription(
         JointState,
-        topics["right_hand_topic"],
+        profile.right_hand,
         lambda message: received["right"].append(message),
-        reliable,
+        hand_qos,
     )
     observer.create_subscription(
         JointState,
-        topics["left_hand_topic"],
+        profile.left_hand,
         lambda message: received["left"].append(message),
-        reliable,
+        hand_qos,
     )
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(observer)
@@ -257,14 +287,19 @@ def run_replay(dataset_path: Path, port: int) -> None:
             command.position[-3:], [0.1, 0.2, 0.3]
         ):
             raise AssertionError("17-axis command order or waist hold failed")
-        if tuple(received["right"][-1].name) != RIGHT_HAND_JOINT_NAMES:
-            raise AssertionError(
-                "right hand command is not the complete 10-axis map"
-            )
-        if tuple(received["left"][-1].name) != LEFT_HAND_JOINT_NAMES:
-            raise AssertionError(
-                "left hand command is not the complete 10-axis map"
-            )
+        for side, finger_names in (
+            ("right", RIGHT_HAND_JOINT_NAMES),
+            ("left", LEFT_HAND_JOINT_NAMES),
+        ):
+            hand = received[side][-1]
+            if (
+                tuple(hand.name) != (*finger_names, HAND_BINARY_JOINT_NAME)
+                or len(hand.position) != len(hand.name)
+                or hand.position[-1] not in (0.0, 1.0)
+            ):
+                raise AssertionError(
+                    f"invalid {side} finger targets or gripper_bin"
+                )
         times = np.asarray([item[0] for item in received["joint"][-50:]])
         measured_hz = 49 / (times[-1] - times[0])
         if not 85 <= measured_hz <= 115:
@@ -292,7 +327,7 @@ def run_replay(dataset_path: Path, port: int) -> None:
                     "waist_hold": True,
                     "complete_hand_maps": True,
                     "fault_stop": True,
-                    "topics": topics,
+                    "topics": _replay_topic_summary(profile),
                 },
                 indent=2,
             )

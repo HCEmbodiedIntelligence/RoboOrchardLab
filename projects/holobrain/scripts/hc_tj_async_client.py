@@ -51,8 +51,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ArmCommandLimiter,
     TimedValue,
     arm_actions,
-    gripper_hand_command,
-    hand_command,
     hand_command_with_binary,
     load_arm_joint_limits,
     measured_hand_closures,
@@ -70,7 +68,16 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
     ControlRelay,
     RobotControlGate,
 )
-from projects.holobrain.scripts.hc_tj_motion import MotionInterface  # noqa: E402
+from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
+    CAMERA_INFO,
+    LIVE_ROBOT_PROFILES,
+    TRANSFORM_STAMPED,
+    X1_REAL,
+    RobotProfile,
+)
+from projects.holobrain.scripts.hc_tj_motion import (  # noqa: E402
+    MotionInterface,
+)
 
 __all__ = [
     "DEFAULT_JOINT_POSITIONS",
@@ -108,6 +115,7 @@ DEFAULT_JOINT_POSITIONS = (
 )
 _RESET_POSITION_TOLERANCE_RAD = 0.02
 _MAX_CONSECUTIVE_DAGGER_JUMPS = 3
+_DEFAULT_OWNERSHIP_TOPIC = "/status/control/ownership"
 # Match the X1 middleware's legacy program-control envelope.
 _LEGACY_DAGGER_ARM_VELOCITY_RAD_S = 3.0
 _LEGACY_DAGGER_TRACKING_LIMIT_RAD = 0.30
@@ -124,8 +132,12 @@ class RobotInterface(str, Enum):
 class HcTjAsyncClientConfig:
     """Configure the HC-TJ observation, inference, and control boundaries.
 
+    robot_profile supplies ROS topics and message types. The first camera
+    supplies the head RGB-D streams used for inference.
+    ownership_topic selects the DAgger control-ownership status stream.
     Legacy hands use command-derived estimates, including with DAgger;
-    measured hand feedback is required only by the Motion backend.
+    measured hand feedback is required only by the Motion backend. Legacy
+    hand commands carry ten finger positions and a binary gripper label.
     Legacy DAgger arm output is capped to the X1 program-control velocity.
     """
 
@@ -138,9 +150,6 @@ class HcTjAsyncClientConfig:
     motion_identity_mapping: bool = False
     enable_dagger: bool = False
     control_token: str = ""
-    ownership_topic: str = "/status/control/ownership"
-    robot_info_topic: str = "/status/robot/info"
-    hand_state_topic: str = "/observation/hands/joint_states"
     allow_competing_publishers: bool = False
     inference_hz: float = 2.0
     control_hz: float = 100.0
@@ -152,16 +161,8 @@ class HcTjAsyncClientConfig:
     """Command acceleration bound retained across chunks, in rad/s²."""
     first_point_jump_rad: float = 0.30
     latency_ewma_alpha: float = 0.2
-    color_topic: str = "/observation/cameras/head/color/compressed"
-    depth_topic: str = "/observation/cameras/head/depth/compressed"
-    calibration_topic: str = "/observation/cameras/head/camera_info"
-    extrinsics_topic: str = "/observation/cameras/head/extrinsics"
-    extrinsics_format: str = "transform_stamped"
-    hand_command_mode: str = "fingers_with_bin"
-    joint_state_topic: str = "/observation/joint_states"
-    joint_command_topic: str = "/hc_teleop/joint_cmd"
-    right_hand_topic: str = "/hc_teleop/joint_cmd_finger_right"
-    left_hand_topic: str = "/hc_teleop/joint_cmd_finger_left"
+    robot_profile: RobotProfile = X1_REAL
+    ownership_topic: str = _DEFAULT_OWNERSHIP_TOPIC
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -213,14 +214,8 @@ class HcTjAsyncClientConfig:
             raise ValueError("first_point_jump_rad must be positive")
         if not 0 < self.latency_ewma_alpha <= 1:
             raise ValueError("latency_ewma_alpha must be in (0, 1]")
-        if self.extrinsics_format not in ("transform_stamped", "json"):
-            raise ValueError(
-                "extrinsics_format must be 'transform_stamped' or 'json'"
-            )
-        if self.hand_command_mode not in ("fingers_with_bin", "gripper", "legacy_fingers"):
-            raise ValueError(
-                "hand_command_mode must be 'fingers_with_bin', 'gripper', or 'legacy_fingers'"
-            )
+        if not self.robot_profile.cameras:
+            raise ValueError("robot_profile must have an RGB-D camera")
 
 
 class ObservationBuffer:
@@ -526,15 +521,9 @@ def _ros_node_class():
             QoSProfile,
             ReliabilityPolicy,
         )
-        import sensor_msgs.msg as _sensor_msgs_msg
         from sensor_msgs.msg import CompressedImage, JointState
         from std_msgs.msg import String
 
-        CameraInfo = getattr(_sensor_msgs_msg, "CameraInfo", None)
-        try:
-            from geometry_msgs.msg import TransformStamped
-        except ImportError:
-            TransformStamped = None
     except ImportError as error:
         raise RuntimeError(
             "HC-TJ client requires a sourced ROS 2 environment with rclpy, "
@@ -548,6 +537,8 @@ def _ros_node_class():
             node_suffix = uuid.uuid4().hex[:8]
             super().__init__(f"holobrain_hc_tj_async_client_{node_suffix}")
             self.config = config
+            profile = config.robot_profile
+            camera = profile.cameras[0]
             self.observations = ObservationBuffer()
             lower, upper = load_arm_joint_limits(config.urdf_path)
             self._check_legacy_dagger_tracking = (
@@ -619,7 +610,6 @@ def _ros_node_class():
             self._authority_events = deque(maxlen=16)
             self._diagnostic_time = time.monotonic()
             self._last_publish_time = None
-            self._gripper_targets: dict[str, float] = {}
             self._publish_gap_max_ms = 0.0
             self._tracking_error_max_rad = 0.0
             self._request_elapsed_ms = 0.0
@@ -651,67 +641,69 @@ def _ros_node_class():
             )
             self.create_subscription(
                 CompressedImage,
-                config.color_topic,
+                camera.color,
                 self._on_color,
                 latest_best_effort,
             )
             self.create_subscription(
                 CompressedImage,
-                config.depth_topic,
+                camera.depth,
                 self._on_depth,
                 latest_best_effort,
             )
             self.create_subscription(
                 JointState,
-                config.joint_state_topic,
+                profile.joint_state,
                 self._on_joints,
                 joint_feedback_qos,
             )
-            if config.calibration_topic.endswith("/camera_info"):
-                if CameraInfo is None:
+            if camera.calibration_type == CAMERA_INFO:
+                try:
+                    from sensor_msgs.msg import CameraInfo
+                except ImportError as error:
                     raise RuntimeError(
-                        "sensor_msgs.msg.CameraInfo is required for "
-                        f"{config.calibration_topic}"
-                    )
+                        f"{CAMERA_INFO} is required for {camera.calibration}"
+                    ) from error
                 self.create_subscription(
                     CameraInfo,
-                    config.calibration_topic,
+                    camera.calibration,
                     self._on_camera_info,
                     latched,
                 )
             else:
                 self.create_subscription(
-                    String, config.calibration_topic, self._on_calibration, latched
+                    String, camera.calibration, self._on_calibration, latched
                 )
-            if config.extrinsics_format == "transform_stamped":
-                if TransformStamped is None:
+            if camera.extrinsics_type == TRANSFORM_STAMPED:
+                try:
+                    from geometry_msgs.msg import TransformStamped
+                except ImportError as error:
                     raise RuntimeError(
-                        "geometry_msgs.msg.TransformStamped is required for "
-                        "extrinsics_format='transform_stamped'"
-                    )
+                        f"{TRANSFORM_STAMPED} is required for"
+                        f" {camera.extrinsics}"
+                    ) from error
                 self.create_subscription(
                     TransformStamped,
-                    config.extrinsics_topic,
+                    camera.extrinsics,
                     self._on_extrinsics_transform,
                     latched,
                 )
             else:
                 self.create_subscription(
-                    String, config.extrinsics_topic, self._on_extrinsics, latched
+                    String, camera.extrinsics, self._on_extrinsics, latched
                 )
 
             self._command_qos = latest_best_effort
             if config.robot_interface is RobotInterface.MOTION:
                 self.create_subscription(
                     String,
-                    config.robot_info_topic,
+                    profile.robot_info,
                     self._on_robot_info,
                     latched,
                 )
-            if config.robot_interface is RobotInterface.MOTION:
                 self.create_subscription(
                     JointState,
-                    config.hand_state_topic,
+                    profile.hand_state,
                     self._on_hands,
                     latest_best_effort,
                 )
@@ -734,16 +726,16 @@ def _ros_node_class():
                 and config.robot_interface is RobotInterface.LEGACY
             ):
                 self._joint_publisher = self.create_publisher(
-                    JointState, config.joint_command_topic, latest_reliable
+                    JointState, profile.joint_command, latest_reliable
                 )
                 self._right_hand_publisher = self.create_publisher(
                     JointState,
-                    config.right_hand_topic,
+                    profile.right_hand,
                     latest_best_effort,
                 )
                 self._left_hand_publisher = self.create_publisher(
                     JointState,
-                    config.left_hand_topic,
+                    profile.left_hand,
                     latest_best_effort,
                 )
             elif not config.enable_control:
@@ -1608,11 +1600,7 @@ def _ros_node_class():
                 topics = (
                     self._motion.topics
                     if self._motion is not None
-                    else (
-                        self.config.joint_command_topic,
-                        self.config.right_hand_topic,
-                        self.config.left_hand_topic,
-                    )
+                    else self.config.robot_profile.command_topics
                 )
                 for topic in topics:
                     if publishers := self._other_publishers(topic):
@@ -1719,27 +1707,6 @@ def _ros_node_class():
                         message.name, message.position = list(names), positions
                         self._motion_publishers[topic].publish(message)
                 else:
-                    if (
-                        action is not None
-                        and self.config.hand_command_mode == "legacy_fingers"
-                    ):
-                        # Match legacy X1 teleop: virtual angle in the
-                        # combined action when legacy_fingers mode is enabled.
-                        step = 3.5 / self.config.control_hz
-                        for name, closure in (
-                            ("R_ban", action[7]),
-                            ("L_ban", action[15]),
-                        ):
-                            previous = self._gripper_targets.get(name, 0.0)
-                            target = float(np.clip(closure, 0, 1)) * 1.5707
-                            position = float(
-                                np.clip(
-                                    target, previous - step, previous + step
-                                )
-                            )
-                            self._gripper_targets[name] = position
-                            joint_message.name.append(name)
-                            joint_message.position.append(position)
                     self._joint_publisher.publish(joint_message)
                 published = time.monotonic()
                 if self._last_publish_time is not None:
@@ -1765,25 +1732,15 @@ def _ros_node_class():
                 ):
                     hand_message = JointState()
                     hand_message.header.stamp = joint_message.header.stamp
-                    if self.config.hand_command_mode == "fingers_with_bin":
-                        names, positions = hand_command_with_binary(
-                            side, float(closure)
-                        )
-                        hand_message.name = list(names)
-                        hand_message.position = positions.tolist()
-                    elif self.config.hand_command_mode == "gripper":
-                        names, positions = gripper_hand_command(float(closure))
-                        hand_message.name = list(names)
-                        hand_message.position = positions.tolist()
-                    else:
-                        names, positions = hand_command(side, float(closure))
-                        hand_message.name = list(names)
-                        hand_message.position = positions.tolist()
-                        hand_message.name.append(
-                            "R_ban" if side == "right" else "L_ban"
-                        )
-                        hand_message.position.append(float(closure >= 0.5))
+                    names, positions = hand_command_with_binary(
+                        side, float(closure)
+                    )
+                    hand_message.name = list(names)
+                    hand_message.position = positions.tolist()
                     publisher.publish(hand_message)
+                    if positions[-1] == 1.0:
+                        count = f"{side}_hand_close_ticks"
+                        self._diagnostic_counts[count] += 1
                 with self._lock:
                     # Estimate hand input from the last published command.
                     # This is not measured hand position feedback.
@@ -1809,15 +1766,13 @@ def _ros_node_class():
 
 
 def _parse_args() -> HcTjAsyncClientConfig:
-    repository_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--instruction", required=True)
     parser.add_argument(
-        "--urdf-path",
-        type=Path,
-        default=repository_root / "projects/holobrain/assets/hc_tj_robot.urdf",
+        "--robot-type", choices=LIVE_ROBOT_PROFILES, default=X1_REAL.name
     )
+    parser.add_argument("--urdf-path", type=Path)
     parser.add_argument("--depth-units-per-meter", type=float, required=True)
     parser.add_argument("--enable-control", action="store_true")
     parser.add_argument(
@@ -1829,14 +1784,12 @@ def _parse_args() -> HcTjAsyncClientConfig:
     parser.add_argument("--motion-identity-mapping", action="store_true")
     parser.add_argument("--enable-dagger", action="store_true")
     parser.add_argument(
+        "--ownership-topic",
+        default=_DEFAULT_OWNERSHIP_TOPIC,
+        help="Control-ownership status topic for DAgger",
+    )
+    parser.add_argument(
         "--control-token", default=os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
-    )
-    parser.add_argument(
-        "--ownership-topic", default="/status/control/ownership"
-    )
-    parser.add_argument("--robot-info-topic", default="/status/robot/info")
-    parser.add_argument(
-        "--hand-state-topic", default="/observation/hands/joint_states"
     )
     parser.add_argument("--control-hz", type=float, default=100.0)
     parser.add_argument(
@@ -1855,28 +1808,21 @@ def _parse_args() -> HcTjAsyncClientConfig:
         type=float,
         default=float(os.environ.get("HC_TJ_FIRST_POINT_JUMP_RAD", "0.30")),
     )
-    for name, default in (
-        ("color-topic", "/observation/cameras/head/color/compressed"),
-        ("depth-topic", "/observation/cameras/head/depth/compressed"),
-        ("calibration-topic", "/observation/cameras/head/camera_info"),
-        ("extrinsics-topic", "/observation/cameras/head/extrinsics"),
-        ("joint-state-topic", "/observation/joint_states"),
-        ("joint-command-topic", "/hc_teleop/joint_cmd"),
-        ("right-hand-topic", "/hc_teleop/joint_cmd_finger_right"),
-        ("left-hand-topic", "/hc_teleop/joint_cmd_finger_left"),
-    ):
-        parser.add_argument(f"--{name}", default=default)
-    parser.add_argument(
-        "--extrinsics-format",
-        choices=("transform_stamped", "json"),
-        default="transform_stamped",
+    options = vars(parser.parse_args())
+    profile = LIVE_ROBOT_PROFILES[options.pop("robot_type")]
+    urdf_path = options.pop("urdf_path")
+    if urdf_path is None:
+        installed_urdf = (
+            _REPOSITORY_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
+        )
+        urdf_path = (
+            installed_urdf if installed_urdf.is_file() else profile.urdf
+        )
+    return HcTjAsyncClientConfig(
+        robot_profile=profile,
+        urdf_path=urdf_path,
+        **options,
     )
-    parser.add_argument(
-        "--hand-command-mode",
-        choices=("fingers_with_bin", "gripper", "legacy_fingers"),
-        default="fingers_with_bin",
-    )
-    return HcTjAsyncClientConfig(**vars(parser.parse_args()))
 
 
 def main() -> None:

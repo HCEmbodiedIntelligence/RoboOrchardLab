@@ -34,6 +34,7 @@ __all__ = [
     "ARM_JOINT_NAMES",
     "ArmCommandLimiter",
     "CONTROL_JOINT_NAMES",
+    "HAND_BINARY_JOINT_NAME",
     "HC_TJ_JOINT_NAMES",
     "HcTjInferenceRequest",
     "LEFT_HAND_CLOSED",
@@ -46,7 +47,6 @@ __all__ = [
     "TimedValue",
     "arm_actions",
     "base_to_zhi_transform",
-    "gripper_hand_command",
     "hand_command",
     "hand_command_with_binary",
     "interpolate_actions",
@@ -70,6 +70,7 @@ RIGHT_ARM_JOINT_NAMES = tuple(f"Joint{i}_R" for i in range(1, 8))
 LEFT_ARM_JOINT_NAMES = tuple(f"Joint{i}_L" for i in range(1, 8))
 ARM_JOINT_NAMES = RIGHT_ARM_JOINT_NAMES + LEFT_ARM_JOINT_NAMES
 CONTROL_JOINT_NAMES = ARM_JOINT_NAMES + ("leg_1", "leg_2", "zhi")
+HAND_BINARY_JOINT_NAME = "gripper_bin"
 HC_TJ_JOINT_NAMES = (
     *RIGHT_ARM_JOINT_NAMES,
     "R_ban",
@@ -512,13 +513,13 @@ def hand_command(
 def hand_command_with_binary(
     side: str, closure: float, *, threshold: float = 0.5
 ) -> tuple[tuple[str, ...], np.ndarray]:
-    """Map closure to 10 continuous finger joints plus binary ``gripper_bin``."""
+    """Map closure to ten finger positions followed by ``gripper_bin``."""
     if not math.isfinite(closure):
         raise ValueError("hand closure must be finite")
     clipped = float(np.clip(closure, 0.0, 1.0))
     names, positions = hand_command(side, clipped)
     return (
-        (*names, "gripper_bin"),
+        (*names, HAND_BINARY_JOINT_NAME),
         np.append(positions, float(clipped >= threshold)),
     )
 
@@ -752,19 +753,6 @@ def base_to_zhi_transform(leg_1: float, leg_2: float, zhi: float) -> np.ndarray:
     t2 = _axis_angle_transform((0.0026826, 0.00018389, 0.37383), (0.0, 1.0, 0.0), float(leg_2))
     t3 = _axis_angle_transform((0.0, -0.0066, 0.35), (0.0, 1.0, 0.0), float(zhi))
     return t1 @ t2 @ t3
-
-
-def gripper_hand_command(
-    closure: float, *, threshold: float = 0.5
-) -> tuple[tuple[str, ...], np.ndarray]:
-    """Build standard ``['gripper', 'gripper_bin']`` hand JointState payload."""
-    if not math.isfinite(closure):
-        raise ValueError("hand closure must be finite")
-    clipped = float(np.clip(closure, 0.0, 1.0))
-    return (
-        ("gripper", "gripper_bin"),
-        np.asarray([clipped, float(clipped >= threshold)], dtype=np.float64),
-    )
 
 
 def parse_camera_info_msg(message: Any) -> np.ndarray:

@@ -33,6 +33,9 @@ from projects.holobrain.scripts.convert_hc_tj_mcap import (
     _readable_mcap_path,
     convert_hc_tj_mcap,
 )
+from projects.holobrain.scripts.hc_tj_async_core import (
+    hand_command_with_binary,
+)
 from projects.holobrain.scripts.hc_tj_mcap_profiles import (
     HOLOBRAIN_JOINT_NAMES,
     ROBOT_PROFILES,
@@ -191,14 +194,27 @@ def _write_synthetic_mcap(
                 LEFT_FINGER_COMMAND_TOPIC,
             ):
                 if camera_info or stamped_pose:
-                    message = replace(message, name=["gripper_bin"])
-                prefix = message.name[0][0]
-                message = replace(
-                    message,
-                    name=[f"{prefix}_finger_{i}" for i in range(10)]
-                    + message.name,
-                    position=np.concatenate([[0.25] * 10, message.position]),
-                )
+                    side = (
+                        "right"
+                        if topic == RIGHT_FINGER_COMMAND_TOPIC
+                        else "left"
+                    )
+                    names, positions = hand_command_with_binary(
+                        side, float(message.position[0])
+                    )
+                    message = replace(
+                        message, name=list(names), position=positions
+                    )
+                else:
+                    prefix = message.name[0][0]
+                    message = replace(
+                        message,
+                        name=[f"{prefix}_finger_{i}" for i in range(10)]
+                        + message.name,
+                        position=np.concatenate(
+                            [[0.25] * 10, message.position]
+                        ),
+                    )
             raw = bytes(typestore.serialize_cdr(message, message.__msgtype__))
             writer.write(
                 connections[topic],
