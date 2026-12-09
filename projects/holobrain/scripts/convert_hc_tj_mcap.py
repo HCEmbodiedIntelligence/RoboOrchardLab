@@ -55,6 +55,22 @@ from robo_orchard_lab.dataset.robot.packaging import (
     TaskData,
 )
 
+try:
+    from projects.holobrain.scripts.hc_tj_async_core import (
+        parse_camera_info_msg,
+        parse_transform_stamped_extrinsics,
+    )
+except ImportError:
+    import sys
+
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in sys.path:
+        sys.path.insert(0, _scripts_dir)
+    from hc_tj_async_core import (
+        parse_camera_info_msg,
+        parse_transform_stamped_extrinsics,
+    )
+
 __all__ = ["convert_hc_tj_mcap", "main"]
 
 MCAP_MAGIC = b"\x89MCAP0\r\n"
@@ -70,6 +86,7 @@ JOINT_COMMAND_TOPIC = "io_teleop/joint_cmd"
 RIGHT_FINGER_COMMAND_TOPIC = "/io_teleop/joint_cmd_finger_right"
 LEFT_FINGER_COMMAND_TOPIC = "/io_teleop/joint_cmd_finger_left"
 CALIBRATION_TOPIC = "/io_teleop/camera_head/calibration"
+CAMERA_INFO_TOPIC = "/observation/cameras/head/camera_info"
 EXTRINSICS_TOPIC = "/io_teleop/camera_head/extrinsics"
 
 EXPECTED_TOPIC_TYPES = {
@@ -82,6 +99,8 @@ EXPECTED_TOPIC_TYPES = {
     CALIBRATION_TOPIC: "std_msgs/msg/String",
     EXTRINSICS_TOPIC: "std_msgs/msg/String",
 }
+EXTRINSICS_TRANSFORM_TYPE = "geometry_msgs/msg/TransformStamped"
+CAMERA_INFO_TYPE = "sensor_msgs/msg/CameraInfo"
 
 ARM_JOINT_NAMES = tuple(
     [f"Joint{i}_R" for i in range(1, 8)] + [f"Joint{i}_L" for i in range(1, 8)]
@@ -126,6 +145,7 @@ class _JointSample:
     position: np.ndarray
     velocity: np.ndarray
     effort: np.ndarray
+    waist: tuple[float, float, float] | None = None
 
 
 @dataclass(slots=True)
@@ -194,9 +214,29 @@ class _October2026Adapter:
             # Waist targets disappear after startup in these recordings.
             selected_names = _October2026Adapter.COMMAND_JOINT_NAMES
         elif topic == RIGHT_FINGER_COMMAND_TOPIC:
-            selected_names = (RIGHT_FINGER_JOINT_NAME,)
+            names_in_msg = list(message.name)
+            if RIGHT_FINGER_JOINT_NAME in names_in_msg:
+                selected_names = (RIGHT_FINGER_JOINT_NAME,)
+            elif "gripper_bin" in names_in_msg:
+                selected_names = (
+                    ("gripper", "gripper_bin")
+                    if "gripper" in names_in_msg
+                    else ("gripper_bin",)
+                )
+            else:
+                selected_names = (RIGHT_FINGER_JOINT_NAME,)
         elif topic == LEFT_FINGER_COMMAND_TOPIC:
-            selected_names = (LEFT_FINGER_JOINT_NAME,)
+            names_in_msg = list(message.name)
+            if LEFT_FINGER_JOINT_NAME in names_in_msg:
+                selected_names = (LEFT_FINGER_JOINT_NAME,)
+            elif "gripper_bin" in names_in_msg:
+                selected_names = (
+                    ("gripper", "gripper_bin")
+                    if "gripper" in names_in_msg
+                    else ("gripper_bin",)
+                )
+            else:
+                selected_names = (LEFT_FINGER_JOINT_NAME,)
         else:
             return message
 
@@ -214,7 +254,11 @@ class _October2026Adapter:
         for field in ("position", "velocity", "effort"):
             values = getattr(message, field)
             if len(values) == 0 and field != "position":
-                fields[field] = values.copy()
+                fields[field] = (
+                    values.copy()
+                    if hasattr(values, "copy")
+                    else list(values)
+                )
                 continue
             if len(values) != len(names):
                 raise ValueError(
@@ -433,11 +477,27 @@ def _parse_joint_sample(
             raise ValueError(f"{topic} {field} contains non-finite values")
         return selected
 
+    waist: tuple[float, float, float] | None = None
+    if {"leg_1", "leg_2", "zhi"} <= set(names):
+        if len(message.position) != len(names):
+            raise ValueError(
+                f"{topic} position has {len(message.position)} values for "
+                f"{len(names)} joint names"
+            )
+        waist_vals = tuple(
+            float(message.position[names.index(joint)])
+            for joint in ("leg_1", "leg_2", "zhi")
+        )
+        if not all(math.isfinite(v) for v in waist_vals):
+            raise ValueError(f"{topic} waist position contains non-finite values")
+        waist = waist_vals
+
     return _JointSample(
         timestamp_ns=timestamp_ns,
         position=select(message.position, "position"),
         velocity=select(message.velocity, "velocity"),
         effort=select(message.effort, "effort"),
+        waist=waist,
     )
 
 
@@ -447,19 +507,33 @@ def _parse_finger_sample(
     topic: str,
     expected_name: str,
 ) -> _FingerSample:
-    """Parse one binary gripper command from a singleton JointState."""
+    """Parse one binary gripper command from a legacy or gripper JointState."""
     names = tuple(message.name)
-    if names != (expected_name,):
+    if names == (expected_name,):
+        if len(message.position) != 1:
+            raise ValueError(
+                f"{topic} position must contain exactly one value, got "
+                f"{len(message.position)}"
+            )
+        position = float(message.position[0])
+    elif names in (("gripper", "gripper_bin"), ("gripper_bin",)):
+        if len(message.position) != len(names):
+            raise ValueError(
+                f"{topic} position has {len(message.position)} values for "
+                f"{len(names)} joint names"
+            )
+        if "gripper" in names:
+            gripper_raw = float(message.position[names.index("gripper")])
+            if not math.isfinite(gripper_raw) or not (0.0 <= gripper_raw <= 1.0):
+                raise ValueError(
+                    f"{topic} gripper continuous value must be finite in [0, 1]"
+                )
+        position = float(message.position[names.index("gripper_bin")])
+    else:
         raise ValueError(
-            f"{topic} joint order mismatch: expected {[expected_name]}, "
-            f"got {list(names)}"
+            f"{topic} joint order mismatch: expected {[expected_name]} or "
+            f"['gripper', 'gripper_bin'], got {list(names)}"
         )
-    if len(message.position) != 1:
-        raise ValueError(
-            f"{topic} position must contain exactly one value, got "
-            f"{len(message.position)}"
-        )
-    position = float(message.position[0])
     if not math.isfinite(position) or position not in (0.0, 1.0):
         raise ValueError(
             f"{topic} position must be the binary end-effector state 0 or 1"
@@ -596,6 +670,135 @@ def _parse_extrinsics(
     return first
 
 
+def _rotation_matrix_to_quat_wxyz(rot: np.ndarray) -> np.ndarray:
+    """Convert a 3x3 rotation matrix to a unit ``(w, x, y, z)`` quaternion."""
+    m = np.asarray(rot, dtype=np.float64)
+    trace = float(np.trace(m))
+    if trace > 0.0:
+        s = 2.0 * math.sqrt(trace + 1.0)
+        w = 0.25 * s
+        x = (m[2, 1] - m[1, 2]) / s
+        y = (m[0, 2] - m[2, 0]) / s
+        z = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2])
+        w = (m[2, 1] - m[1, 2]) / s
+        x = 0.25 * s
+        y = (m[0, 1] + m[1, 0]) / s
+        z = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = 2.0 * math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2])
+        w = (m[0, 2] - m[2, 0]) / s
+        x = (m[0, 1] + m[1, 0]) / s
+        y = 0.25 * s
+        z = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = 2.0 * math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1])
+        w = (m[1, 0] - m[0, 1]) / s
+        x = (m[0, 2] + m[2, 0]) / s
+        y = (m[1, 2] + m[2, 1]) / s
+        z = 0.25 * s
+    quat = np.asarray([w, x, y, z], dtype=np.float64)
+    quat /= float(np.linalg.norm(quat))
+    return quat
+
+
+def _nearest_waist_positions(
+    timestamp_ns: int, joint_states: list[_JointSample], timestamps: list[int]
+) -> tuple[float, float, float]:
+    if not joint_states:
+        raise ValueError(
+            "joint_states are required to resolve base_link extrinsics"
+        )
+    idx = bisect.bisect_left(timestamps, timestamp_ns)
+    candidates: list[_JointSample] = []
+    if idx < len(joint_states):
+        candidates.append(joint_states[idx])
+    if idx > 0:
+        candidates.append(joint_states[idx - 1])
+    nearest = min(
+        candidates, key=lambda sample: abs(sample.timestamp_ns - timestamp_ns)
+    )
+    if nearest.waist is None:
+        raise ValueError(
+            "joint_states lack waist joints (leg_1, leg_2, zhi) required for base_link extrinsics"
+        )
+    return nearest.waist
+
+
+def _parse_camera_info_calibrations(
+    messages: list[Any],
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int]]:
+    """Parse ``sensor_msgs/msg/CameraInfo`` messages into intrinsics & distortion."""
+    if not messages:
+        raise ValueError(
+            f"Required topic {CAMERA_INFO_TOPIC} has no messages"
+        )
+    parsed: list[tuple[np.ndarray, np.ndarray, tuple[int, int]]] = []
+    for msg in messages:
+        intrinsic_4x4 = parse_camera_info_msg(msg)
+        intrinsic = intrinsic_4x4[:3, :3].astype(np.float32)
+        d_raw = np.asarray(list(msg.d), dtype=np.float32)
+        if len(d_raw) == 0:
+            distortion = np.zeros(5, dtype=np.float32)
+        elif len(d_raw) >= 5:
+            distortion = d_raw[:5].astype(np.float32)
+        else:
+            distortion = np.pad(d_raw, (0, 5 - len(d_raw))).astype(np.float32)
+        hw = (int(msg.height), int(msg.width))
+        parsed.append((intrinsic, distortion, hw))
+
+    first = parsed[0]
+    for current in parsed[1:]:
+        if (
+            current[2] != first[2]
+            or not np.allclose(current[0], first[0], rtol=0, atol=1e-6)
+            or not np.allclose(current[1], first[1], rtol=0, atol=1e-6)
+        ):
+            raise ValueError("Camera calibration changes within the episode")
+    return first
+
+
+def _parse_transform_stamped_extrinsics(
+    samples: list[tuple[int, Any]],
+    joint_states: list[_JointSample],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Parse ``TransformStamped`` extrinsics into ``(zhi_to_cam_xyz, quat_wxyz)``."""
+    if not samples:
+        raise ValueError(f"Required topic {EXTRINSICS_TOPIC} has no messages")
+    sorted_states = sorted(joint_states, key=lambda s: s.timestamp_ns)
+    timestamps = [s.timestamp_ns for s in sorted_states]
+    parsed: list[tuple[np.ndarray, np.ndarray]] = []
+    any_base_link = False
+    for stamp_ns, msg in samples:
+        frame_id = str(getattr(getattr(msg, "header", None), "frame_id", "")).strip()
+        if frame_id == "base_link":
+            any_base_link = True
+            waist = _nearest_waist_positions(stamp_ns, sorted_states, timestamps)
+            zhi_to_eye = parse_transform_stamped_extrinsics(
+                msg, waist_positions=waist
+            )
+        else:
+            zhi_to_eye = parse_transform_stamped_extrinsics(msg)
+        zhi_to_cam = np.linalg.inv(zhi_to_eye)
+        xyz = zhi_to_cam[:3, 3].astype(np.float32)
+        quat_wxyz = _rotation_matrix_to_quat_wxyz(zhi_to_cam[:3, :3]).astype(
+            np.float32
+        )
+        parsed.append((xyz, quat_wxyz))
+
+    first = parsed[0]
+    atol = 1e-4 if any_base_link else 1e-6
+    for current in parsed[1:]:
+        same_quat = np.allclose(current[1], first[1], rtol=0, atol=atol)
+        opposite_quat = np.allclose(current[1], -first[1], rtol=0, atol=atol)
+        if not np.allclose(current[0], first[0], rtol=0, atol=atol) or not (
+            same_quat or opposite_quat
+        ):
+            raise ValueError("Camera extrinsics change within the episode")
+    return first
+
+
 def _validate_compressed_samples(
     samples: list[_CompressedSample],
     *,
@@ -646,7 +849,9 @@ def _load_source(read_path: Path) -> _ParsedSource:
     right_finger_commands: list[_FingerSample] = []
     left_finger_commands: list[_FingerSample] = []
     calibration_values: list[dict[str, Any]] = []
+    calibration_messages: list[Any] = []
     extrinsics_values: list[dict[str, Any]] = []
+    extrinsics_samples: list[tuple[int, Any]] = []
     counts: Counter[str] = Counter()
     command_zero_tail_messages = 0
     finger_trimmed_tail_messages = 0
@@ -656,13 +861,18 @@ def _load_source(read_path: Path) -> _ParsedSource:
         source_topics = {connection.topic for connection in reader.connections}
         adapter = None
         topic_map = {topic: topic for topic in EXPECTED_TOPIC_TYPES}
-        if source_topics.intersection(_October2026Adapter.TOPICS.values()):
+        adapter_topics = set(_October2026Adapter.TOPICS.values()) | {
+            CAMERA_INFO_TOPIC
+        }
+        if source_topics.intersection(adapter_topics):
             if source_topics.intersection(EXPECTED_TOPIC_TYPES):
                 raise ValueError(
                     "Mixed hc_tj MCAP topic layouts are ambiguous"
                 )
             adapter = _October2026Adapter()
-            topic_map = adapter.TOPICS
+            topic_map = dict(adapter.TOPICS)
+            if CAMERA_INFO_TOPIC in source_topics:
+                topic_map[CALIBRATION_TOPIC] = CAMERA_INFO_TOPIC
         canonical_topics = {
             actual: topic for topic, actual in topic_map.items()
         }
@@ -673,6 +883,7 @@ def _load_source(read_path: Path) -> _ParsedSource:
             topic = canonical_topics.get(connection.topic)
             if topic is not None:
                 connections_by_topic[topic].append(connection)
+        topic_msgtypes: dict[str, str] = {}
         for topic, expected_type in EXPECTED_TOPIC_TYPES.items():
             connections = connections_by_topic[topic]
             if not connections:
@@ -683,11 +894,21 @@ def _load_source(read_path: Path) -> _ParsedSource:
                 _normalize_msgtype(connection.msgtype)
                 for connection in connections
             }
-            if actual_types != {expected_type}:
+            if (
+                topic == CALIBRATION_TOPIC
+                and topic_map[CALIBRATION_TOPIC] == CAMERA_INFO_TOPIC
+            ):
+                allowed_types = {CAMERA_INFO_TYPE}
+            elif adapter is not None and topic == EXTRINSICS_TOPIC:
+                allowed_types = {expected_type, EXTRINSICS_TRANSFORM_TYPE}
+            else:
+                allowed_types = {expected_type}
+            if len(actual_types) != 1 or not actual_types <= allowed_types:
                 raise ValueError(
-                    f"{topic} type mismatch: expected {expected_type}, got "
-                    f"{sorted(actual_types)}"
+                    f"{topic} type mismatch: expected {sorted(allowed_types)}, "
+                    f"got {sorted(actual_types)}"
                 )
+            topic_msgtypes[topic] = next(iter(actual_types))
 
         selected_connections = [
             connection
@@ -698,7 +919,7 @@ def _load_source(read_path: Path) -> _ParsedSource:
             connections=selected_connections
         ):
             topic = canonical_topics[connection.topic]
-            msgtype = EXPECTED_TOPIC_TYPES[topic]
+            msgtype = topic_msgtypes[topic]
             message, trimmed = _deserialize_message(
                 typestore,
                 raw,
@@ -754,16 +975,34 @@ def _load_source(read_path: Path) -> _ParsedSource:
                     )
                 )
             elif topic == CALIBRATION_TOPIC:
-                calibration_values.append(_json_object(message, topic))
+                if msgtype == CAMERA_INFO_TYPE:
+                    calibration_messages.append(message)
+                else:
+                    calibration_values.append(_json_object(message, topic))
             elif topic == EXTRINSICS_TOPIC:
-                extrinsics_values.append(_json_object(message, topic))
+                if msgtype == EXTRINSICS_TRANSFORM_TYPE:
+                    extrinsics_samples.append((timestamp_ns, message))
+                else:
+                    extrinsics_values.append(_json_object(message, topic))
 
-    intrinsic_mat, distortion, image_hw = _parse_calibrations(
-        calibration_values
-    )
-    camera_to_zhi_xyz, camera_to_zhi_quat_wxyz = _parse_extrinsics(
-        extrinsics_values
-    )
+    if topic_msgtypes[CALIBRATION_TOPIC] == CAMERA_INFO_TYPE:
+        intrinsic_mat, distortion, image_hw = _parse_camera_info_calibrations(
+            calibration_messages
+        )
+    else:
+        intrinsic_mat, distortion, image_hw = _parse_calibrations(
+            calibration_values
+        )
+    if topic_msgtypes[EXTRINSICS_TOPIC] == EXTRINSICS_TRANSFORM_TYPE:
+        camera_to_zhi_xyz, camera_to_zhi_quat_wxyz = (
+            _parse_transform_stamped_extrinsics(
+                extrinsics_samples, joint_states
+            )
+        )
+    else:
+        camera_to_zhi_xyz, camera_to_zhi_quat_wxyz = _parse_extrinsics(
+            extrinsics_values
+        )
     _validate_compressed_samples(
         colors, topic=COLOR_TOPIC, image_hw=image_hw, depth=False
     )

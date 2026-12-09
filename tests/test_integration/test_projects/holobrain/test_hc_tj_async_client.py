@@ -329,11 +329,13 @@ def ros(monkeypatch):
         def __init__(self, name):
             self.name = name
             self.subscriptions, self.publishers, self.competitors = {}, {}, {}
+            self.subscription_groups = {}
             self.timers = []
             self.now_ns = 1_000_000_000
 
-        def create_subscription(self, kind, topic, callback, qos):
+        def create_subscription(self, kind, topic, callback, qos, callback_group=None):
             self.subscriptions[topic] = (kind, callback, qos)
+            self.subscription_groups[topic] = callback_group
 
         def create_publisher(self, kind, topic, qos):
             pub = Publisher()
@@ -389,6 +391,9 @@ def ros(monkeypatch):
             return self.connected
 
     for name, module in {
+        "rclpy.callback_groups": SimpleNamespace(
+            MutuallyExclusiveCallbackGroup=lambda: object()
+        ),
         "rclpy.node": SimpleNamespace(Node=Node),
         "rclpy.qos": SimpleNamespace(
             QoSProfile=lambda **kwargs: SimpleNamespace(**kwargs),
@@ -857,8 +862,13 @@ class TestInterfaceConfig:
         cfg = config(enable_control=True)
         node = ros.create(cfg)
         joint_qos = node.subscriptions[cfg.joint_state_topic][2]
-        assert joint_qos.reliability == "reliable"
-        assert joint_qos.depth == 100
+        assert joint_qos.reliability == "best_effort"
+        assert joint_qos.depth == 10
+        assert node.subscription_groups[cfg.joint_state_topic] is not None
+        assert (
+            node.subscription_groups[cfg.joint_state_topic]
+            is not node.subscription_groups[cfg.color_topic]
+        )
         assert node.publishers[cfg.joint_command_topic].qos.depth == 1
         assert node.subscriptions[cfg.color_topic][2].depth == 1
 

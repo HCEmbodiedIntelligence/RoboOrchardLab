@@ -66,7 +66,7 @@ from robo_orchard_lab.models.holobrain.processor import (  # noqa: E402
 
 logger = LoggerManager().get_child(__name__)
 
-CONTROL_HZ = 200  # Hz for realbot control
+CONTROL_HZ = 100  # Hz for realbot control
 TRAINING_HZ = 30  # Hz for training
 INTERPOLATION = CONTROL_HZ / TRAINING_HZ
 TRI_CAMERA_PROFILE = "tri_camera_dual_arm"

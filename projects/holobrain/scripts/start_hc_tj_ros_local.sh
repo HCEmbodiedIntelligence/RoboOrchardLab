@@ -133,6 +133,9 @@ echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步。
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
+OPENBLAS_NUM_THREADS="${HC_TJ_CLIENT_OPENBLAS_THREADS:-1}" \
+OMP_NUM_THREADS="${HC_TJ_CLIENT_OMP_THREADS:-1}" \
+MKL_NUM_THREADS="${HC_TJ_CLIENT_MKL_THREADS:-1}" \
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_async_client.py" \
   --server-url "http://127.0.0.1:${INFERENCE_PORT}/holobrain/hc_tj_async/v2" \
   --instruction "${INSTRUCTION}" \
@@ -143,7 +146,7 @@ echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
   --control-hz "${HC_TJ_CONTROL_HZ:-30.0}" \
   --color-topic /observation/cameras/head/color/compressed \
   --depth-topic /observation/cameras/head/depth/compressed \
-  --calibration-topic /observation/cameras/head/calibration \
+  --calibration-topic /observation/cameras/head/camera_info \
   --extrinsics-topic /observation/cameras/head/extrinsics \
   --joint-state-topic /observation/joint_states \
   --hand-state-topic /observation/hands/joint_states \
