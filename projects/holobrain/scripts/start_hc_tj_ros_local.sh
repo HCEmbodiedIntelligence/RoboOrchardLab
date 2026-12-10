@@ -50,6 +50,7 @@ set -u
 
 PYTHON="${HC_TJ_PYTHON:-/home/hc-em-lap/miniforge3/envs/holobrain/bin/python}"
 MODEL_DIR="${HC_TJ_MODEL_DIR:-/home/hc-em-lap/workspace/weights/holobrain/261130_export/model/}"
+ROBOT_TYPE="${HC_TJ_ROBOT_TYPE:-X1_REAL}"
 URDF_ARGS=()
 INFERENCE_PORT="${HC_TJ_INFERENCE_PORT:-2000}"
 INSTRUCTION="${*:-${HC_TJ_INSTRUCTION:-grasp red snack}}"
@@ -138,7 +139,7 @@ fi
 chmod 600 "${TOKEN_FILE}"
 echo "[local-launcher] Robot=${HC_TJ_ROBOT_IP} Local=${HC_TJ_LOCAL_IP} (${HC_TJ_WIRED_IFACE}) ROS_DOMAIN_ID=${ROS_DOMAIN_ID}"
 echo "[local-launcher] DDS=${FASTRTPS_DEFAULT_PROFILES_FILE}"
-echo "[local-launcher] 使用 X1_REAL 机器人配置读取观测和控制话题。"
+echo "[local-launcher] 使用 ${ROBOT_TYPE} 机器人配置读取观测和控制话题。"
 echo "[local-launcher] 检查机器人有线时钟（${HC_TJ_ROBOT_IP}）：连续 2 秒偏差不超过 10 ms。"
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_clock_check.py" \
   --server "${HC_TJ_ROBOT_IP}"
@@ -177,18 +178,17 @@ echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步（
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
-# 每侧手部命令固定为 10 个手指目标角和 gripper_bin。
+# 手部命令格式、观测和控制话题由所选机器人 profile 决定。
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_async_client.py" \
-  --robot-type X1_REAL \
+  --robot-type "${ROBOT_TYPE}" \
   --server-url "http://127.0.0.1:${INFERENCE_PORT}/holobrain/hc_tj_async/v2" \
   --instruction "${INSTRUCTION}" \
   "${URDF_ARGS[@]}" \
   --depth-units-per-meter "${HC_TJ_DEPTH_UNITS_PER_METER:-1000}" \
   --control-token "${HC_TJ_CONTROL_TOKEN}" \
-  --inference-hz "${HC_TJ_INFERENCE_HZ:-30.0}" \
-  --control-hz "${HC_TJ_CONTROL_HZ:-30.0}" \
+  --inference-hz "${HC_TJ_INFERENCE_HZ:-15.0}" \
+  --control-hz "${HC_TJ_CONTROL_HZ:-100.0}" \
   --first-point-jump-rad "${HC_TJ_FIRST_POINT_JUMP_RAD:-2.0}" \
   --state-timeout-s "${HC_TJ_STATE_TIMEOUT_S:-0.6}" \
-  --ownership-topic /status/control/ownership \
   --enable-dagger \
   --enable-control 2>&1 | tee "${CLIENT_LOG}"

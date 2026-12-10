@@ -28,7 +28,6 @@ import uuid
 from collections import Counter, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from enum import Enum
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -45,20 +44,19 @@ sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HZ,
-    CONTROL_JOINT_NAMES,
+    ARM_JOINT_NAMES,
     HC_TJ_JOINT_NAMES,
     ActionDiscontinuityError,
     ArmCommandLimiter,
     TimedValue,
     arm_actions,
-    hand_command_with_binary,
     load_arm_joint_limits,
-    measured_hand_closures,
     nearest_timed_value,
     parse_camera_calibration,
     parse_camera_info_msg,
     parse_robot_camera_extrinsics,
     parse_transform_stamped_extrinsics,
+    project_joint_positions,
     sample_actions,
     trim_elapsed_actions,
     validate_action_chunk,
@@ -70,20 +68,17 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
 )
 from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
     CAMERA_INFO,
+    DEFAULT_X1_JOINT_POSITIONS as DEFAULT_JOINT_POSITIONS,
     LIVE_ROBOT_PROFILES,
     TRANSFORM_STAMPED,
     X1_REAL,
     RobotProfile,
-)
-from projects.holobrain.scripts.hc_tj_motion import (  # noqa: E402
-    MotionInterface,
 )
 
 __all__ = [
     "DEFAULT_JOINT_POSITIONS",
     "HcTjAsyncClientConfig",
     "ObservationBuffer",
-    "RobotInterface",
     "main",
 ]
 
@@ -92,53 +87,20 @@ class _FeedbackTimingError(ValueError):
     """Timing violation requiring stable feedback and fresh human authority."""
 
 
-# Positions follow CONTROL_JOINT_NAMES: both 7-axis arms, then leg_1,
-# leg_2, and zhi. Hands are commanded by their dedicated publishers.
-DEFAULT_JOINT_POSITIONS = (
-    -1.130321733036805,
-    -0.7488408179558761,
-    1.2421810235648036,
-    -1.5615996326025259,
-    0.14459746322931552,
-    0.436243163681092,
-    -0.03755520693488968,
-    1.4708313794854644,
-    -0.7665212115377759,
-    -1.5988311572740517,
-    -1.612405156192131,
-    0.03962631818631988,
-    0.13397872423862664,
-    -0.010267844630530324,
-    0.21072105306881997,
-    0.6668054431158328,
-    0.15834697039601572,
-)
 _RESET_POSITION_TOLERANCE_RAD = 0.02
 _MAX_CONSECUTIVE_DAGGER_JUMPS = 3
-_DEFAULT_OWNERSHIP_TOPIC = "/status/control/ownership"
-# Match the X1 middleware's legacy program-control envelope.
-_LEGACY_DAGGER_ARM_VELOCITY_RAD_S = 3.0
-_LEGACY_DAGGER_TRACKING_LIMIT_RAD = 0.30
-
-
-class RobotInterface(str, Enum):
-    """Select one command backend without changing legacy defaults."""
-
-    LEGACY = "legacy"
-    MOTION = "hc_motion"
 
 
 @dataclass(frozen=True, slots=True)
 class HcTjAsyncClientConfig:
     """Configure the HC-TJ observation, inference, and control boundaries.
 
-    robot_profile supplies ROS topics and message types. The first camera
+    robot_profile supplies ROS topics, message types, body joint layout,
+    hand command format, and DAgger safety bounds. The first camera
     supplies the head RGB-D streams used for inference.
-    ownership_topic selects the DAgger control-ownership status stream.
-    Legacy hands use command-derived estimates, including with DAgger;
-    measured hand feedback is required only by the Motion backend. Legacy
-    hand commands carry ten finger positions and a binary gripper label.
-    Legacy DAgger arm output is capped to the X1 program-control velocity.
+    ownership_topic overrides the profile's DAgger control-ownership topic
+    when explicitly provided.
+    Hands use command-derived estimates, including with DAgger.
     """
 
     server_url: str
@@ -146,8 +108,6 @@ class HcTjAsyncClientConfig:
     urdf_path: Path
     depth_units_per_meter: float
     enable_control: bool = False
-    robot_interface: RobotInterface = RobotInterface.LEGACY
-    motion_identity_mapping: bool = False
     enable_dagger: bool = False
     control_token: str = ""
     allow_competing_publishers: bool = False
@@ -156,18 +116,21 @@ class HcTjAsyncClientConfig:
     request_timeout_s: float = 30.0
     camera_timeout_s: float = 1.0
     state_timeout_s: float = 0.25
-    max_arm_velocity_rad_s: float = 10
-    max_arm_acceleration_rad_s2: float = 10
+    max_arm_velocity_rad_s: float = 10.0
+    max_arm_acceleration_rad_s2: float = 1.0
     """Command acceleration bound retained across chunks, in rad/s²."""
     first_point_jump_rad: float = 0.30
-    latency_ewma_alpha: float = 0.2
+    latency_ewma_alpha: float = 0.9
     robot_profile: RobotProfile = X1_REAL
-    ownership_topic: str = _DEFAULT_OWNERSHIP_TOPIC
+    ownership_topic: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "robot_interface", RobotInterface(self.robot_interface)
-        )
+        if not self.ownership_topic:
+            object.__setattr__(
+                self, "ownership_topic", self.robot_profile.ownership_topic
+            )
+        if not self.ownership_topic.strip():
+            raise ValueError("ownership_topic must not be empty")
         version = "v2" if self.enable_dagger else "v1"
         if not self.server_url.endswith(f"/hc_tj_async/{version}"):
             raise ValueError(f"server_url must target /hc_tj_async/{version}")
@@ -175,11 +138,6 @@ class HcTjAsyncClientConfig:
             raise ValueError(
                 "DAgger requires a control_token of at least 16 characters"
             )
-        if self.robot_interface is RobotInterface.MOTION:
-            if not self.motion_identity_mapping:
-                raise ValueError(
-                    "Motion requires explicit identity mapping opt-in"
-                )
         if not self.instruction.strip():
             raise ValueError("instruction must not be empty")
         if not self.urdf_path.is_file():
@@ -214,20 +172,54 @@ class HcTjAsyncClientConfig:
             raise ValueError("first_point_jump_rad must be positive")
         if not 0 < self.latency_ewma_alpha <= 1:
             raise ValueError("latency_ewma_alpha must be in (0, 1]")
-        if not self.robot_profile.cameras:
+        profile = self.robot_profile
+        if not profile.cameras:
             raise ValueError("robot_profile must have an RGB-D camera")
+        if (
+            profile.control_joints[:14] != ARM_JOINT_NAMES
+            or len(set(profile.control_joints)) != len(profile.control_joints)
+            or not set(profile.waist_joints) <= set(profile.control_joints)
+        ):
+            raise ValueError(
+                "robot_profile control_joints must lead with the 14 unique "
+                "arm joints and include all waist_joints"
+            )
+        if profile.default_joint_positions is not None:
+            posture = np.asarray(
+                profile.default_joint_positions, dtype=np.float64
+            )
+            if posture.shape != (
+                len(profile.control_joints),
+            ) or not np.all(np.isfinite(posture)):
+                raise ValueError(
+                    "robot_profile default_joint_positions must match "
+                    "control_joints"
+                )
+        elif self.enable_control and not self.enable_dagger:
+            raise ValueError(
+                "non-DAgger control requires default_joint_positions "
+                "in robot_profile"
+            )
 
 
 class ObservationBuffer:
     """Cache bounded ROS observations and synchronize on RGB time."""
 
-    def __init__(self, capacity: int = 120) -> None:
+    def __init__(
+        self, capacity: int = 120, *, robot_profile: RobotProfile = X1_REAL
+    ) -> None:
+        if not robot_profile.cameras:
+            raise ValueError("robot_profile must have an RGB-D camera")
         self._lock = threading.Lock()
+        self._profile = robot_profile
+        self._camera = robot_profile.cameras[0]
+        self._joint_dim = len(robot_profile.control_joints)
+        self._waist_indices = robot_profile.waist_indices
         self._colors: deque[TimedValue] = deque(maxlen=capacity)
         self._depths: deque[TimedValue] = deque(maxlen=capacity)
         self._joints: deque[TimedValue] = deque(maxlen=capacity)
         self._intrinsic_mat: np.ndarray | None = None
-        self._zhi_to_eye_mat: np.ndarray | None = None
+        self._robot_to_eye_mat: np.ndarray | None = None
         self._extrinsics_transform: Any | None = None
 
     def add_color(self, timestamp_ns: int, data: bytes) -> None:
@@ -245,10 +237,14 @@ class ObservationBuffer:
             )
 
     def add_joints(self, timestamp_ns: int, positions: np.ndarray) -> None:
-        """Cache one canonical 17-axis feedback sample."""
+        """Cache one projected body-joint feedback sample."""
         values = np.asarray(positions, dtype=np.float64)
-        if values.shape != (17,) or not np.all(np.isfinite(values)):
-            raise ValueError("joint feedback must be finite with shape [17]")
+        if values.shape != (self._joint_dim,) or not np.all(
+            np.isfinite(values)
+        ):
+            raise ValueError(
+                f"joint feedback must be finite with shape [{self._joint_dim}]"
+            )
         with self._lock:
             self._joints.append(
                 TimedValue(timestamp_ns, values.copy(), time.monotonic())
@@ -256,42 +252,63 @@ class ObservationBuffer:
 
     def set_calibration(self, payload: str) -> None:
         """Validate and atomically replace the camera intrinsic matrix."""
-        value = parse_camera_calibration(payload)
+        value = parse_camera_calibration(
+            payload, camera_name=self._camera.frame_id
+        )
         with self._lock:
             self._intrinsic_mat = value
 
     def set_camera_info(self, message: Any) -> None:
-        """Validate and atomically replace the intrinsic matrix from CameraInfo."""
+        """Validate and replace the intrinsic matrix from CameraInfo."""
         value = parse_camera_info_msg(message)
         with self._lock:
             self._intrinsic_mat = value
 
     def set_extrinsics(self, payload: str) -> None:
-        """Validate and atomically replace the static zhi-to-eye transform."""
-        value = parse_robot_camera_extrinsics(payload)
+        """Validate and replace the reference-to-camera transform."""
+        value = parse_robot_camera_extrinsics(
+            payload,
+            reference_frame=self._profile.reference_frame,
+            child_frame=self._camera.pose_child,
+        )
         with self._lock:
-            self._zhi_to_eye_mat = value
+            self._robot_to_eye_mat = value
             self._extrinsics_transform = None
+
+    def _resolve_stamped_extrinsics(
+        self, message: Any, waist: tuple[float, ...] | None
+    ) -> np.ndarray:
+        if self._camera.stamped_pose is not None:
+            return np.linalg.inv(self._camera.stamped_pose(message, waist))
+        return parse_transform_stamped_extrinsics(
+            message, waist_positions=waist
+        )
 
     def set_extrinsics_transform(self, message: Any) -> None:
         """Validate and cache a TransformStamped extrinsics message."""
         frame_id = str(
             getattr(getattr(message, "header", None), "frame_id", "")
         ).strip()
-        if frame_id == "zhi_Link":
-            value = parse_transform_stamped_extrinsics(message)
+        if frame_id == self._profile.reference_frame:
+            value = self._resolve_stamped_extrinsics(message, None)
             with self._lock:
-                self._zhi_to_eye_mat = value
+                self._robot_to_eye_mat = value
                 self._extrinsics_transform = None
-        elif frame_id == "base_link":
-            parse_transform_stamped_extrinsics(
-                message, waist_positions=(0.0, 0.0, 0.0)
+        elif (
+            self._profile.waist_parent
+            and frame_id == self._profile.waist_parent
+        ):
+            self._resolve_stamped_extrinsics(
+                message, (0.0,) * len(self._waist_indices)
             )
             with self._lock:
                 self._extrinsics_transform = message
-                self._zhi_to_eye_mat = None
+                self._robot_to_eye_mat = None
         else:
-            parse_transform_stamped_extrinsics(message)
+            raise ValueError(
+                f"unsupported extrinsics frame_id {frame_id!r} for profile "
+                f"{self._profile.name}"
+            )
 
     def synchronized(
         self,
@@ -302,7 +319,7 @@ class ObservationBuffer:
                 not self._colors
                 or self._intrinsic_mat is None
                 or (
-                    self._zhi_to_eye_mat is None
+                    self._robot_to_eye_mat is None
                     and self._extrinsics_transform is None
                 )
             ):
@@ -323,19 +340,21 @@ class ObservationBuffer:
                 stream_name="joints",
             )
             if self._extrinsics_transform is not None:
-                waist = tuple(float(v) for v in joints.value[14:17])
-                zhi_to_eye = parse_transform_stamped_extrinsics(
+                waist = tuple(
+                    float(joints.value[index]) for index in self._waist_indices
+                )
+                robot_to_eye = self._resolve_stamped_extrinsics(
                     self._extrinsics_transform,
-                    waist_positions=waist,
+                    waist,
                 )
             else:
-                zhi_to_eye = self._zhi_to_eye_mat.copy()
+                robot_to_eye = self._robot_to_eye_mat.copy()
             return (
                 color,
                 depth,
                 joints,
                 self._intrinsic_mat.copy(),
-                zhi_to_eye,
+                robot_to_eye,
             )
 
     def latest_joints(self) -> TimedValue:
@@ -401,7 +420,7 @@ def _build_request(
     left_hand_observation: float,
     remaining_actions: np.ndarray | None,
     delay_horizon: int,
-) -> tuple[dict[str, tuple[str, bytes, str]], dict[str, str], int]:
+) -> tuple[dict[str, tuple[str, bytes, str]], dict[str, str]]:
     color, depth, joints, intrinsic, zhi_to_eye = snapshot
     color_image = _decode_compressed(color.value, color=True)
     depth_m = _decode_compressed(depth.value, color=False).astype(np.float32)
@@ -431,7 +450,7 @@ def _build_request(
     }
     if "remaining_actions" in arrays:
         form["delay_horizon"] = str(delay_horizon)
-    return files, form, joints.timestamp_ns
+    return files, form
 
 
 def _post_inference(
@@ -539,31 +558,38 @@ def _ros_node_class():
             self.config = config
             profile = config.robot_profile
             camera = profile.cameras[0]
-            self.observations = ObservationBuffer()
+            self.observations = ObservationBuffer(robot_profile=profile)
             lower, upper = load_arm_joint_limits(config.urdf_path)
-            self._check_legacy_dagger_tracking = (
-                config.enable_dagger
-                and config.robot_interface is RobotInterface.LEGACY
-            )
             arm_velocity = config.max_arm_velocity_rad_s
-            if self._check_legacy_dagger_tracking:
+            if (
+                config.enable_dagger
+                and profile.dagger_arm_velocity_rad_s is not None
+            ):
                 arm_velocity = min(
-                    arm_velocity, _LEGACY_DAGGER_ARM_VELOCITY_RAD_S
+                    arm_velocity, profile.dagger_arm_velocity_rad_s
                 )
+            self._tracking_limit_rad = (
+                profile.dagger_tracking_limit_rad
+                if config.enable_dagger
+                else None
+            )
             self.limiter = ArmCommandLimiter(
                 lower,
                 upper,
                 arm_velocity,
                 max_acceleration_rad_s2=config.max_arm_acceleration_rad_s2,
             )
-            self._default_joint_positions = np.asarray(
-                DEFAULT_JOINT_POSITIONS, dtype=np.float64
+            self._default_joint_positions = (
+                np.asarray(profile.default_joint_positions, dtype=np.float64)
+                if profile.default_joint_positions is not None
+                else None
             )
-            if np.any(self._default_joint_positions[:14] < lower) or np.any(
-                self._default_joint_positions[:14] > upper
+            if self._default_joint_positions is not None and (
+                np.any(self._default_joint_positions[:14] < lower)
+                or np.any(self._default_joint_positions[:14] > upper)
             ):
                 raise ValueError(
-                    "default arm posture is outside the HC-TJ URDF limits"
+                    "default arm posture is outside the URDF joint limits"
                 )
             self._lock = threading.RLock()
             # One inference plus at most one server-suppressed observation
@@ -581,10 +607,6 @@ def _ros_node_class():
             self._auto_grant: tuple[str, str, int] | None = None
             self._jump_rejections = 0
             self._relay = None
-            self._motion: MotionInterface | None = None
-            self._motion_publishers = {}
-            self._hand_received = -math.inf
-            self._hand_stamp_ns = 0
             self._last_request = -math.inf
             self._last_observation_timestamp_ns: int | None = None
             self._latency_ewma: float | None = None
@@ -600,9 +622,7 @@ def _ros_node_class():
             self._feedback_manual_grant: tuple[str, str, int] | None = None
             self._feedback_timing: dict[str, Any] = {}
             self._reset_complete = (
-                not config.enable_control
-                or config.enable_dagger
-                or config.robot_interface is RobotInterface.MOTION
+                not config.enable_control or config.enable_dagger
             )
             self._reset_limiter_initialized = False
             self._diagnostic_counts = Counter()
@@ -693,20 +713,6 @@ def _ros_node_class():
                     String, camera.extrinsics, self._on_extrinsics, latched
                 )
 
-            self._command_qos = latest_best_effort
-            if config.robot_interface is RobotInterface.MOTION:
-                self.create_subscription(
-                    String,
-                    profile.robot_info,
-                    self._on_robot_info,
-                    latched,
-                )
-                self.create_subscription(
-                    JointState,
-                    profile.hand_state,
-                    self._on_hands,
-                    latest_best_effort,
-                )
             if config.enable_dagger:
                 self.create_subscription(
                     String, config.ownership_topic, self._on_ownership, latched
@@ -721,10 +727,7 @@ def _ros_node_class():
             self._joint_publisher = None
             self._right_hand_publisher = None
             self._left_hand_publisher = None
-            if (
-                config.enable_control
-                and config.robot_interface is RobotInterface.LEGACY
-            ):
+            if config.enable_control:
                 self._joint_publisher = self.create_publisher(
                     JointState, profile.joint_command, latest_reliable
                 )
@@ -738,7 +741,7 @@ def _ros_node_class():
                     profile.left_hand,
                     latest_best_effort,
                 )
-            elif not config.enable_control:
+            else:
                 self.get_logger().warning(
                     "dry-run active: no control publishers were created"
                 )
@@ -753,9 +756,7 @@ def _ros_node_class():
                         "configured_arm_velocity_rad_s": (
                             config.max_arm_velocity_rad_s
                         ),
-                        "tracking_limit_rad": _LEGACY_DAGGER_TRACKING_LIMIT_RAD
-                        if self._check_legacy_dagger_tracking
-                        else None,
+                        "tracking_limit_rad": self._tracking_limit_rad,
                         "arm_acceleration_rad_s2": (
                             config.max_arm_acceleration_rad_s2
                         ),
@@ -904,76 +905,16 @@ def _ros_node_class():
         def _on_joints(self, message: Any) -> None:
             self._diagnostic_counts["joints"] += 1
             try:
-                if self.config.robot_interface is RobotInterface.MOTION:
-                    if self._motion is None:
-                        return
-                    positions = self._motion.feedback(
-                        message.name, message.position
-                    )
-                elif tuple(message.name) != CONTROL_JOINT_NAMES:
-                    raise ValueError(
-                        "joint feedback order does not match HC-TJ "
-                        "17-axis order"
-                    )
-                else:
-                    positions = np.asarray(message.position)
+                profile = self.config.robot_profile
+                positions = project_joint_positions(
+                    message.name,
+                    message.position,
+                    profile.control_joints,
+                    exact_order=profile.state_order,
+                )
                 self.observations.add_joints(_timestamp_ns(message), positions)
             except ValueError as error:
                 self._latch_fault(str(error))
-
-        def _on_robot_info(self, message: Any) -> None:
-            try:
-                motion = MotionInterface.from_info(
-                    json.loads(message.data),
-                    identity_mapping=self.config.motion_identity_mapping,
-                )
-                if 1 / self.config.control_hz >= motion.servo_lease_s:
-                    raise ValueError(
-                        "control_hz is too slow for the Motion servo lease"
-                    )
-                with self._lock:
-                    if self._motion is not None:
-                        if self._motion != motion:
-                            raise ValueError(
-                                "Motion profile changed; restart and "
-                                "verify mapping"
-                            )
-                        return
-                    self._motion = motion
-                    if self.config.enable_control:
-                        self._motion_publishers = {
-                            topic: self.create_publisher(
-                                JointState, topic, self._command_qos
-                            )
-                            for topic in motion.topics
-                        }
-            except (ValueError, TypeError) as error:
-                self._latch_fault(str(error))
-
-        def _on_hands(self, message: Any) -> None:
-            try:
-                stamp = _timestamp_ns(message)
-                age = (self.get_clock().now().nanoseconds - stamp) * 1e-9
-                if not -0.05 <= age <= self.config.state_timeout_s:
-                    return
-                right, left = measured_hand_closures(
-                    message.name, message.position
-                )
-                with self._lock:
-                    if stamp <= self._hand_stamp_ns:
-                        return
-                    (
-                        self._right_hand_observation,
-                        self._left_hand_observation,
-                    ) = right, left
-                    self._hand_received, self._hand_stamp_ns = (
-                        time.monotonic(),
-                        stamp,
-                    )
-            except ValueError as error:
-                self.get_logger().warning(
-                    f"Rejected measured hand feedback: {error}"
-                )
 
         def _on_ownership(self, message: Any) -> None:
             try:
@@ -1125,28 +1066,6 @@ def _ros_node_class():
                         return
                 self._latch_fault(f"inference/protocol failure: {error}")
 
-        def _hands_ready(self) -> bool:
-            # Legacy hands keep the v1 open-loop contract in DAgger too.
-            if self.config.robot_interface is RobotInterface.LEGACY:
-                return True
-            ready = (
-                time.monotonic() - self._hand_received
-                <= self.config.state_timeout_s
-                and (
-                    not self.config.enable_dagger
-                    or self._hand_stamp_ns > self._resume_stamp_ns
-                )
-            )
-            if not ready and self.config.enable_dagger:
-                with self._gate.lock:
-                    if self._received_action_chunk or (
-                        self._future is not None
-                        and self._future_window == self._control_window
-                    ):
-                        self._gate.invalidate("measured hand feedback stale")
-                        self._sync_control()
-            return ready
-
         def _on_calibration(self, message: Any) -> None:
             try:
                 self.observations.set_calibration(message.data)
@@ -1227,8 +1146,8 @@ def _ros_node_class():
                 )
             if self.config.enable_control:
                 # A DDS sample can reach its callback long after publication.
-                # All control backends require synchronized robot/client ROS
-                # clocks, including legacy reset and limiter reseeding.
+                # Active control requires synchronized robot/client ROS clocks,
+                # including posture reset and limiter reseeding.
                 if not -0.05 <= age <= self.config.state_timeout_s:
                     reason = "future" if age < -0.05 else "old"
                     raise _FeedbackTimingError(
@@ -1239,7 +1158,7 @@ def _ros_node_class():
         def _pause_feedback(
             self, error: ValueError, *, reason: str = "feedback_timing"
         ) -> None:
-            """Stop output and rearm only after stable feedback and manual control."""
+            """Stop output until feedback stabilizes and human rearms AUTO."""
             if not self.config.enable_dagger:
                 self._latch_fault(f"control safety failure: {error}")
                 return
@@ -1320,7 +1239,6 @@ def _ros_node_class():
                         f"Suppressed observation request failed: {error}"
                     )
             if self._future is not None and self._future.done():
-                # future 是用来组包并发送请求的
                 future, self._future = self._future, None
                 future_window = self._future_window
                 try:
@@ -1469,13 +1387,6 @@ def _ros_node_class():
             if snapshot[0].timestamp_ns == self._last_observation_timestamp_ns:
                 self._inference_wait = "duplicate_camera_frame"
                 return
-            if allowed and (
-                self.config.enable_dagger
-                or self.config.robot_interface is RobotInterface.MOTION
-            ):
-                if not self._hands_ready():
-                    self._inference_wait = "measured_hands_stale"
-                    return
             remaining = self._remaining_actions(now) if allowed else None
             with self._lock:
                 latency = self._latency_ewma or 0.0
@@ -1537,7 +1448,7 @@ def _ros_node_class():
             rejects completions from invalidated windows. Exceptions travel
             through the future into the existing fault handling.
             """
-            files, form, _ = _build_request(
+            files, form = _build_request(
                 snapshot, self.config, right_hand, left_hand, remaining, delay
             )
             form.update(metadata)
@@ -1561,7 +1472,7 @@ def _ros_node_class():
         def _control_tick(self) -> None:
             self._control_wait = "ready"
             # Permission invalidation and final arm/hand publication share this
-            # lock, including the legacy initial posture branch.
+            # lock, including the initial posture reset branch.
             with self._gate.lock:
                 if self._feedback_pause is not None:
                     self._poll_feedback_recovery()
@@ -1574,19 +1485,11 @@ def _ros_node_class():
                     ):
                         self._control_wait = "authority_or_relay_closed"
                         return
-                    if not self._hands_ready():
-                        self._control_wait = "measured_hands_stale"
-                        return
                 self._control_tick_permitted()
 
         def _control_tick_permitted(self) -> None:
             if not self.config.enable_control or self.fault is not None:
                 self._control_wait = "disabled_or_fault"
-                return
-            if (
-                self.config.robot_interface is RobotInterface.MOTION
-                and self._motion is None
-            ):
                 return
             with self._lock:
                 if (
@@ -1597,12 +1500,7 @@ def _ros_node_class():
                     self._control_wait = "awaiting_first_action"
                     return
             if not self.config.allow_competing_publishers:
-                topics = (
-                    self._motion.topics
-                    if self._motion is not None
-                    else self.config.robot_profile.command_topics
-                )
-                for topic in topics:
+                for topic in self.config.robot_profile.command_topics:
                     if publishers := self._other_publishers(topic):
                         self._latch_fault(
                             f"competing publishers on {topic}: {publishers}"
@@ -1661,9 +1559,10 @@ def _ros_node_class():
                             period,
                             max_step_seconds=1.0 / self.config.control_hz,
                         )
+                profile = self.config.robot_profile
                 joint_message = JointState()
                 joint_message.header.stamp = self.get_clock().now().to_msg()
-                joint_message.name = list(CONTROL_JOINT_NAMES)
+                joint_message.name = list(profile.control_joints)
                 joint_message.position = [
                     *arm.tolist(),
                     *(
@@ -1678,7 +1577,7 @@ def _ros_node_class():
                 ):
                     self._sync_control()
                     return
-                if self._check_legacy_dagger_tracking:
+                if self._tracking_limit_rad is not None:
                     measured = feedback_sample.value[:14]
                     error = np.abs(arm - measured)
                     joint = int(np.argmax(error))
@@ -1686,28 +1585,21 @@ def _ros_node_class():
                     self._tracking_error_max_rad = max(
                         self._tracking_error_max_rad, deviation
                     )
-                    if deviation > _LEGACY_DAGGER_TRACKING_LIMIT_RAD:
+                    if deviation > self._tracking_limit_rad:
                         self._diagnostic_counts["tracking_limit_pauses"] += 1
                         self._pause_feedback(
                             ValueError(
                                 "arm command exceeds measured tracking limit: "
-                                f"joint={CONTROL_JOINT_NAMES[joint]} "
+                                f"joint={ARM_JOINT_NAMES[joint]} "
                                 f"target_rad={arm[joint]:.6f} "
                                 f"measured_rad={measured[joint]:.6f} "
                                 f"error_rad={deviation:.6f} "
-                                f"limit_rad={_LEGACY_DAGGER_TRACKING_LIMIT_RAD:.6f}"
+                                f"limit_rad={self._tracking_limit_rad:.6f}"
                             ),
                             reason="target_tracking_error",
                         )
                         return
-                if self._motion is not None:
-                    for topic, names, positions in self._motion.commands(arm):
-                        message = JointState()
-                        message.header.stamp = joint_message.header.stamp
-                        message.name, message.position = list(names), positions
-                        self._motion_publishers[topic].publish(message)
-                else:
-                    self._joint_publisher.publish(joint_message)
+                self._joint_publisher.publish(joint_message)
                 published = time.monotonic()
                 if self._last_publish_time is not None:
                     self._publish_gap_max_ms = max(
@@ -1716,13 +1608,11 @@ def _ros_node_class():
                     )
                 self._last_publish_time = published
                 self._diagnostic_counts["published"] += 1
-                if self._motion is not None:
-                    return  # Hands must never bypass HC through legacy topics.
 
                 if action is None:
                     if reset_complete:
                         self.get_logger().info(
-                            "default HC-TJ posture reached; inference enabled"
+                            "default robot posture reached; inference enabled"
                         )
                     return
 
@@ -1732,7 +1622,7 @@ def _ros_node_class():
                 ):
                     hand_message = JointState()
                     hand_message.header.stamp = joint_message.header.stamp
-                    names, positions = hand_command_with_binary(
+                    names, positions = profile.build_hand_command(
                         side, float(closure)
                     )
                     hand_message.name = list(names)
@@ -1775,23 +1665,22 @@ def _parse_args() -> HcTjAsyncClientConfig:
     parser.add_argument("--urdf-path", type=Path)
     parser.add_argument("--depth-units-per-meter", type=float, required=True)
     parser.add_argument("--enable-control", action="store_true")
-    parser.add_argument(
-        "--robot-interface",
-        type=RobotInterface,
-        choices=list(RobotInterface),
-        default=RobotInterface.LEGACY,
-    )
-    parser.add_argument("--motion-identity-mapping", action="store_true")
     parser.add_argument("--enable-dagger", action="store_true")
     parser.add_argument(
         "--ownership-topic",
-        default=_DEFAULT_OWNERSHIP_TOPIC,
-        help="Control-ownership status topic for DAgger",
+        default="",
+        help="Override the robot profile's control-ownership topic for DAgger",
     )
     parser.add_argument(
         "--control-token", default=os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
     )
     parser.add_argument("--control-hz", type=float, default=100.0)
+    parser.add_argument(
+        "--max-arm-velocity-rad-s",
+        type=float,
+        default=10.0,
+        help="Command velocity limit before profile DAgger cap",
+    )
     parser.add_argument(
         "--max-arm-acceleration-rad-s2",
         type=float,
@@ -1816,7 +1705,9 @@ def _parse_args() -> HcTjAsyncClientConfig:
             _REPOSITORY_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
         )
         urdf_path = (
-            installed_urdf if installed_urdf.is_file() else profile.urdf
+            installed_urdf
+            if profile.robot_name == "hc_tj" and installed_urdf.is_file()
+            else profile.urdf
         )
     return HcTjAsyncClientConfig(
         robot_profile=profile,

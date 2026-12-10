@@ -34,7 +34,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     TimedValue,
     hand_command,
 )
-from projects.holobrain.scripts.hc_tj_motion import MotionInterface
 
 
 class TestContinuousExecution:
@@ -43,7 +42,9 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(config(enable_control=True))
+        node = ros.create(
+            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+        )
         q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
         node._reset_complete = node._received_action_chunk = True
         node.limiter.reset(q[:14])
@@ -80,7 +81,11 @@ class TestContinuousExecution:
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
         node = ros.create(
-            config(enable_control=True, inference_hz=inference_hz)
+            config(
+                enable_control=True,
+                inference_hz=inference_hz,
+                max_arm_velocity_rad_s=0.25,
+            )
         )
         q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
         feedback(node, ros)
@@ -120,7 +125,9 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(config(enable_control=True))
+        node = ros.create(
+            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+        )
         feedback(node, ros)
         q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
         node._reset_complete = node._received_action_chunk = True
@@ -432,41 +439,6 @@ def ros(monkeypatch):
         node.destroy_node()
 
 
-def motion_info():
-    groups = {}
-    for group, prefix, count in (
-        ("right_arm", "right_joint_", 7),
-        ("left_arm", "left_joint_", 7),
-        ("waist", "waist_joint_", 3),
-    ):
-        groups[group] = dict(
-            joint_names=[f"{prefix}{i}" for i in range(1, count + 1)],
-            units=["rad"] * count,
-            limits=[dict(lower=-4, upper=4)] * count,
-            endpoints=(
-                {
-                    kind: f"/control/motion/{group}/{kind}"
-                    for kind in (
-                        "servo_j",
-                        "servo_p",
-                        "move_j",
-                        "move_l",
-                        "move_p",
-                    )
-                }
-                if group != "waist"
-                else {}
-            ),
-        )
-    return dict(
-        schema="hc-robot-api/v1",
-        profile_id="x1",
-        revision="profile-a",
-        groups=groups,
-        servo=dict(servo_lease_ms=100),
-    )
-
-
 def send_state(node, ros, state="AUTO", epoch=1, dagger_enabled=True):
     msg = ros.Message()
     msg.data = json.dumps(
@@ -493,11 +465,13 @@ def feedback(node, ros, names=CONTROL_JOINT_NAMES):
 
 
 class TestFeedbackRecovery:
-    def test_legacy_dagger_tracks_at_the_middleware_speed(
+    def test_dagger_tracks_at_the_middleware_speed(
         self, config, ros, monkeypatch
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
+        profile = replace(client.X1_REAL, dagger_arm_velocity_rad_s=1.0)
+        assert client.X1_REAL.dagger_arm_velocity_rad_s == 3.0
         node = ros.create(
             config(
                 enable_control=True,
@@ -505,6 +479,7 @@ class TestFeedbackRecovery:
                 control_token="x" * 16,
                 max_arm_velocity_rad_s=2.0,
                 first_point_jump_rad=1.0,
+                robot_profile=profile,
             )
         )
         q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
@@ -570,8 +545,8 @@ class TestFeedbackRecovery:
         node._native_started = clock[0]
         node._future, node._future_window = old, node._control_window
         node.limiter.reset(q[:14])
-        node.limiter.previous[3] += 0.2999
-        node.limiter.previous_velocity[3] = 0.25
+        node.limiter.previous_command[3] += 0.2999
+        node.limiter.previous_command_velocity[3] = 0.25
         feedback(node, ros)
         node._control_tick()
 
@@ -841,10 +816,9 @@ class TestInferenceRequest:
                 -1, 16
             )
         )
-        files, form, joint_stamp_ns = client._build_request(
+        files, form = client._build_request(
             snapshot, config(), 0.4, 0.6, remaining, 1
         )
-        assert joint_stamp_ns == snapshot[2].timestamp_ns
         arrays = {
             name: np.load(BytesIO(payload), allow_pickle=False)
             for name, (_, payload, _) in files.items()
@@ -910,125 +884,21 @@ class TestInterfaceConfig:
         )
         assert cfg.control_hz == 100
 
-    def test_motion_requires_explicit_identity_mapping(self, config):
-        with pytest.raises(ValueError, match="identity mapping"):
-            config(robot_interface="hc_motion")
-        cfg = config(robot_interface="hc_motion", motion_identity_mapping=True)
-        assert cfg.robot_profile.joint_state == "/observation/joint_states"
-        assert (
-            cfg.robot_profile.cameras[0].color
-            == config().robot_profile.cameras[0].color
-        )
-
     def test_dagger_requires_token_and_v2(self, config):
         with pytest.raises(ValueError, match="control_token"):
             config(enable_dagger=True)
 
-
-class TestMotionBoundary:
-    def test_named_mapping_preserves_right_left_waist(self):
-        motion = MotionInterface.from_info(
-            motion_info(), identity_mapping=True
-        )
-        names = list(motion.joint_names)
-        assert motion.feedback(
-            names[::-1], list(range(17))[::-1]
-        ).tolist() == list(range(17))
-        with pytest.raises(ValueError, match="waist"):
-            motion.feedback(names[:14], [0] * 14)
-        commands = motion.commands(np.arange(14) / 10)
-        assert commands[0][1][0] == "right_joint_1"
-        assert commands[1][2][0] == 0.7
-        assert "move_l" in motion.capabilities["left_arm"]
-
-    @pytest.mark.parametrize("problem", ["duplicate", "nan", "length"])
-    def test_invalid_named_feedback_is_rejected(self, problem):
-        motion = MotionInterface.from_info(
-            motion_info(), identity_mapping=True
-        )
-        names, positions = list(motion.joint_names), [0.0] * 17
-        if problem == "duplicate":
-            names[-1] = names[0]
-        elif problem == "nan":
-            positions[0] = np.nan
-        else:
-            positions.pop()
-        with pytest.raises(ValueError):
-            motion.feedback(names, positions)
-
-    def test_rejects_unknown_profile_and_bad_units(self):
-        info = motion_info()
-        info["profile_id"] = "other"
-        with pytest.raises(ValueError):
-            MotionInterface.from_info(info, identity_mapping=True)
-        info = motion_info()
-        info["groups"]["left_arm"]["units"][0] = "deg"
-        with pytest.raises(ValueError):
-            MotionInterface.from_info(info, identity_mapping=True)
-
-    def test_motion_creates_only_discovered_servoj_publishers(
-        self, config, ros
-    ):
-        node = ros.create(
-            config(
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
-                enable_control=True,
-            )
-        )
-        assert not node.publishers
-        msg = ros.Message()
-        msg.data = json.dumps(motion_info())
-        node._on_robot_info(msg)
-        assert set(node.publishers) == set(node._motion.topics)
-        feedback(node, ros, node._motion.joint_names)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
-        node.limiter.reset(q[:14])
-        node._native_actions = np.r_[q[:7], 0, q[7:14], 0][None, :]
-        node._control_tick()
-        assert node.fault is None
-        assert all(len(pub.messages) == 1 for pub in node.publishers.values())
-        assert all(
-            len(pub.messages[0].name) == 7 for pub in node.publishers.values()
-        )
-        for offset, topic in zip((0, 7), node._motion.topics, strict=True):
-            command = node.publishers[topic].messages[0]
-            assert command.name == list(
-                node._motion.joint_names[offset : offset + 7]
-            )
-            np.testing.assert_allclose(
-                command.position, q[offset : offset + 7]
-            )
-            assert command.header.stamp.sec == 1
-            assert command.header.stamp.nanosec == 0
-
     def test_dry_run_has_no_publishers(self, config, ros):
-        for motion in (False, True):
-            node = ros.create(
-                config(
-                    robot_interface="hc_motion" if motion else "legacy",
-                    motion_identity_mapping=motion,
-                )
-            )
-            if motion:
-                msg = ros.Message()
-                msg.data = json.dumps(motion_info())
-                node._on_robot_info(msg)
-            assert not node.publishers
+        node = ros.create(config())
+        assert not node.publishers
 
-    def test_competing_motion_publisher_blocks_arm_output(self, config, ros):
-        node = ros.create(
-            config(
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
-                enable_control=True,
-            )
-        )
-        msg = ros.Message()
-        msg.data = json.dumps(motion_info())
-        node._on_robot_info(msg)
+    def test_competing_publisher_blocks_output(self, config, ros):
+        cfg = config(enable_control=True)
+        node = ros.create(cfg)
+        node._reset_complete = True
         node._native_actions = np.zeros((1, 16))
-        node.competitors[node._motion.topics[0]] = [
+        node._received_action_chunk = True
+        node.competitors[cfg.robot_profile.command_topics[0]] = [
             SimpleNamespace(node_name="other", node_namespace="/")
         ]
         node._control_tick()
@@ -1458,15 +1328,14 @@ class TestDaggerBoundary:
         assert node._native_actions is None
         assert node.fault is None
 
-    @pytest.mark.parametrize("outcome", ["result", "error", "cancelled"])
-    def test_takeover_stops_inference_and_resume_starts_fresh(
+    @pytest.mark.parametrize("outcome", ["result", "error", "inflight"])
+    def test_takeover_runs_suppressed_preview_and_resume_starts_fresh(
         self, config, ros, monkeypatch, outcome
     ):
         node = ros.create(config(enable_dagger=True, control_token="x" * 16))
         send_state(node, ros)
         old_future = Future()
-        if outcome != "cancelled":
-            old_future.set_running_or_notify_cancel()
+        old_future.set_running_or_notify_cancel()
         node._future = old_future
         node._future_window = node._control_window
         node._native_actions = np.ones((64, 16))
@@ -1478,23 +1347,41 @@ class TestDaggerBoundary:
         assert node._native_actions is None
         assert node._latency_ewma is None
         assert not node._received_action_chunk
+
+        preview_snapshot = tuple(
+            TimedValue(node.now_ns, b"preview", time.monotonic())
+            for _ in range(3)
+        ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations,
-            "synchronized",
-            lambda: pytest.fail("observation accessed during takeover"),
+            node.observations, "synchronized", lambda: preview_snapshot
+        )
+        preview_built = []
+        preview_forms = []
+        monkeypatch.setattr(
+            client,
+            "_build_request",
+            lambda *args: preview_built.append(args) or ({}, {}),
+        )
+        monkeypatch.setattr(
+            node,
+            "_request_inference",
+            lambda files, form: preview_forms.append(form) or (None, 0.01),
         )
         node._inference_tick()
-        assert node._inference_wait == "authority_or_relay_closed"
+        node._discard_future.result(timeout=1)
+        assert preview_built[0][-2:] == (None, 0)
+        assert preview_forms[0]["control_window"] == node._control_window
+        assert node._native_actions is None
+
         node.now_ns += 1
         send_state(node, ros, "AUTO", 3)
-        if outcome != "cancelled":
+        if outcome == "inflight":
             node._inference_tick()
             assert node._inference_wait == "inference_inflight"
-        else:
-            assert old_future.cancelled()
-        if outcome == "error":
+            old_future.set_result((np.ones((64, 16)), 0.01))
+        elif outcome == "error":
             old_future.set_exception(RuntimeError("obsolete failure"))
-        elif outcome == "result":
+        else:
             old_future.set_result((np.ones((64, 16)), 0.01))
         node._gate.resume_started -= 0.001
         snapshot = tuple(
@@ -1650,7 +1537,7 @@ class TestDaggerBoundary:
         assert all(not pub.messages for pub in node.publishers.values())
 
     @pytest.mark.parametrize("dagger", [False, True])
-    def test_legacy_hands_publish_and_feed_inference_without_feedback(
+    def test_hands_publish_and_feed_inference_without_feedback(
         self, config, ros, monkeypatch, dagger
     ):
         cv2 = pytest.importorskip("cv2")
@@ -1660,7 +1547,7 @@ class TestDaggerBoundary:
             enable_control=True,
         )
         node = ros.create(cfg)
-        assert cfg.robot_profile.hand_state not in node.subscriptions
+        assert "/observation/hands/joint_states" not in node.subscriptions
         if dagger:
             send_state(node, ros)
         node.now_ns += 1
@@ -1733,36 +1620,17 @@ class TestDaggerBoundary:
             assert hand.name[-1] == "gripper_bin"
             assert hand.position[-1] == label
 
-    def test_motion_hand_loss_still_revokes_window(self, config, ros):
-        profile = replace(
-            config().robot_profile,
-            hand_state="/motion_test/hands",
-            robot_info="/motion_test/info",
-        )
-        ownership_topic = "/motion_test/ownership"
+    def test_ownership_topic_override_binds_subscription(self, config, ros):
+        ownership_topic = "/custom_test/ownership"
         node = ros.create(
             config(
                 enable_dagger=True,
                 control_token="x" * 16,
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
-                robot_profile=profile,
                 ownership_topic=ownership_topic,
             )
         )
-        assert {
-            profile.hand_state,
-            profile.robot_info,
-            ownership_topic,
-        } <= node.subscriptions.keys()
+        assert ownership_topic in node.subscriptions
         assert "/status/control/ownership" not in node.subscriptions
-        send_state(node, ros)
-        old = node._control_window
-        node._native_actions = np.zeros((64, 16))
-        node._received_action_chunk = True
-        assert not node._hands_ready()
-        assert node._control_window != old
-        assert node._native_actions is None
 
 
 class TestCommandLine:
@@ -1775,21 +1643,20 @@ class TestCommandLine:
                 "enable_dagger": True,
                 "control_token": "x" * 16,
                 "ownership_topic": "/custom/control/ownership",
-                "robot_interface": "hc_motion",
-                "motion_identity_mapping": True,
                 "allow_competing_publishers": True,
                 "inference_hz": 6.0,
                 "control_hz": 50.0,
                 "request_timeout_s": 10.0,
                 "camera_timeout_s": 2.0,
                 "state_timeout_s": 0.5,
+                "max_arm_velocity_rad_s": 2.5,
                 "max_arm_acceleration_rad_s2": 0.5,
                 "first_point_jump_rad": 0.4,
             },
         ],
     )
     def test_cli_matches_config(self, config, monkeypatch, overrides):
-        expected = config(**{"max_arm_acceleration_rad_s2": 1.0, **overrides})
+        expected = config(**overrides)
         monkeypatch.delenv("HC_TJ_GATEWAY_TOKEN", raising=False)
         monkeypatch.delenv("HC_TJ_FIRST_POINT_JUMP_RAD", raising=False)
         argv = [

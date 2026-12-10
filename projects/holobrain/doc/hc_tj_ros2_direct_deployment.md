@@ -47,11 +47,10 @@ cd ~/workspace/RoboOrchardLab
 ./projects/holobrain/scripts/start_hc_tj_ros_local.sh 'Pick up the object.'
 ```
 
-旧命令 `start_hc_tj_http_local.sh` 保留为兼容入口，会直接转到上述 ROS 2 启动脚本。
-
-启动脚本选择 `--robot-type X1_REAL`，客户端从该 profile 读取观测和控制话题。
+启动脚本默认通过 `HC_TJ_ROBOT_TYPE=X1_REAL` 选择 `--robot-type X1_REAL`（默认推理频率
+`15 Hz`、控制频率 `100 Hz`），客户端从该 profile 读取观测话题、控制话题、关节布局与手部命令格式。
 直接启动客户端时也默认使用 `X1_REAL`。部署使用自定义 URDF 时可设置
-`HC_TJ_URDF_PATH`。省略时优先使用已有的部署 URDF，再使用 profile 的 URDF。
+`HC_TJ_URDF_PATH`。省略时 X1 系列优先使用仓库内置部署 URDF，再回退到 profile 的 URDF。
 
 真机直连的观测话题包括：
 
@@ -61,16 +60,16 @@ cd ~/workspace/RoboOrchardLab
 - `/observation/cameras/head/extrinsics`
 - `/observation/joint_states`
 
-启动脚本通过 `--ownership-topic /status/control/ownership` 指定 DAgger 的控制权状态订阅。
-Motion 后端另外订阅
-`/observation/hands/joint_states` 和 `/status/robot/info`。
+DAgger 的控制权状态默认使用 profile 中的 `/status/control/ownership`（也可通过
+`--ownership-topic` 覆盖）。
 
 模型可以在未授权时持续计算，但动作只有在 Dashboard 开启程序控制、所有权状态为
 `AUTO/grant/motion` 且控制心跳有效时才会送入中间件。启动和重连不会自动授权。
 
-legacy 客户端在普通推理和 DAgger 中都通过 `/hc_teleop/joint_cmd_finger_right`
-和对应的左手话题发送每侧 10 个手指目标角，末尾附带 `gripper_bin`。
-模型开合量达到 0.5 时标签取 1，否则取 0。更新自定义启动命令时可直接删去
+`X1_REAL` profile 在普通推理和 DAgger 中都通过 `/hc_teleop/joint_cmd_finger_right`
+和对应的左手话题发送每侧 10 个手指目标角，末尾附带 `gripper_bin`（夹爪机型如 `X1L` 则在
+profile 中声明 `gripper` + `gripper_bin` 模式）。
+模型开合量达到 0.5 时标签取 1，否则取 0。更新自定义启动命令时可直接删去旧版
 `--hand-command-mode` 及其取值。
 
 启动脚本的 `runtime/holobrain_ros/client_*.log`

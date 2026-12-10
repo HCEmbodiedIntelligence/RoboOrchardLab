@@ -19,6 +19,7 @@
 from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -26,17 +27,29 @@ import numpy as np
 
 if __package__:
     from .hc_tj_async_core import (  # noqa: TID252
+        ARM_JOINT_NAMES,
+        CONTROL_JOINT_NAMES,
         HAND_BINARY_JOINT_NAME,
-        parse_transform_stamped_extrinsics,
+        HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
+        gripper_hand_command,
+        hand_command_with_binary,
+        x1_camera_to_zhi_transform,
     )
 else:
     from hc_tj_async_core import (
+        ARM_JOINT_NAMES,
+        CONTROL_JOINT_NAMES,
         HAND_BINARY_JOINT_NAME,
-        parse_transform_stamped_extrinsics,
+        HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
+        gripper_hand_command,
+        hand_command_with_binary,
+        x1_camera_to_zhi_transform,
     )
 
 __all__ = [
     "CameraProfile",
+    "DEFAULT_X1_JOINT_POSITIONS",
+    "HandCommandMode",
     "LIVE_ROBOT_PROFILES",
     "RobotProfile",
     "ROBOT_PROFILES",
@@ -47,19 +60,48 @@ __all__ = [
 CAMERA_INFO = "sensor_msgs/msg/CameraInfo"
 TRANSFORM_STAMPED = "geometry_msgs/msg/TransformStamped"
 
-ARM_JOINT_NAMES = tuple(
-    f"Joint{i}_{side}" for side in ("R", "L") for i in range(1, 8)
-)
-HOLOBRAIN_JOINT_NAMES = (
-    *ARM_JOINT_NAMES[:7],
-    "R_ban",
-    *ARM_JOINT_NAMES[7:],
-    "L_ban",
-)
 _X1_WAIST_JOINTS = ("leg_1", "leg_2", "zhi")
-_X1_SOURCE_ORDER = ARM_JOINT_NAMES + _X1_WAIST_JOINTS
+_X1L_WAIST_JOINTS = ("JGJ_Joint", "QGJ_Joint", "QG_Joint", "YGJ_Joint")
+_X1_SOURCE_ORDER = CONTROL_JOINT_NAMES
 _HEAD_CAMERA_INFO = "/observation/cameras/head/camera_info"
-_ASSETS = Path(__file__).resolve().parents[3] / "hc_assets"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_ASSETS = _REPO_ROOT / "hc_assets"
+_X1_ASSET_URDF = _ASSETS / "hc_tj_description/urdf/hc_tj_robot.urdf"
+_X1_DEPLOY_URDF = _REPO_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
+_X1_DEFAULT_URDF = (
+    _X1_ASSET_URDF if _X1_ASSET_URDF.is_file() else _X1_DEPLOY_URDF
+)
+
+# Positions follow CONTROL_JOINT_NAMES: both 7-axis arms, then leg_1,
+# leg_2, and zhi. Hands are commanded by their dedicated publishers.
+DEFAULT_X1_JOINT_POSITIONS = (
+    -1.130321733036805,
+    -0.7488408179558761,
+    1.2421810235648036,
+    -1.5615996326025259,
+    0.14459746322931552,
+    0.436243163681092,
+    -0.03755520693488968,
+    1.4708313794854644,
+    -0.7665212115377759,
+    -1.5988311572740517,
+    -1.612405156192131,
+    0.03962631818631988,
+    0.13397872423862664,
+    -0.010267844630530324,
+    0.21072105306881997,
+    0.6668054431158328,
+    0.15834697039601572,
+)
+
+
+class HandCommandMode(str, Enum):
+    """Select the JointState payload layout for hand command topics."""
+
+    # Ten OmniHand finger targets followed by gripper_bin.
+    FINGERS_WITH_BINARY = "fingers_with_bin"
+    # Continuous gripper closure followed by binary gripper_bin.
+    GRIPPER_WITH_BINARY = "gripper"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +160,6 @@ class RobotProfile:
     joint can supply the output when the side-specific joint is absent.
     waist_joints are the measured FK inputs for poses recorded in waist_parent.
     auxiliary_topics may coexist with the required streams and are not read.
-    Hand feedback and robot info are live-only subscriptions.
     """
 
     name: str
@@ -141,13 +182,34 @@ class RobotProfile:
     waist_joints: tuple[str, ...] = ()
     waist_parent: str | None = None
     auxiliary_topics: tuple[str, ...] = ()
-    hand_state: str = "/observation/hands/joint_states"
-    robot_info: str = "/status/robot/info"
+    ownership_topic: str = "/status/control/ownership"
+    control_joints: tuple[str, ...] = _X1_SOURCE_ORDER
+    default_joint_positions: tuple[float, ...] | None = (
+        DEFAULT_X1_JOINT_POSITIONS
+    )
+    hand_command_mode: HandCommandMode = HandCommandMode.FINGERS_WITH_BINARY
+    dagger_arm_velocity_rad_s: float | None = 3.0
+    dagger_tracking_limit_rad: float | None = 0.30
 
     @property
     def command_topics(self) -> tuple[str, str, str]:
         """Return command topics in body, right hand, left hand order."""
         return self.joint_command, self.right_hand, self.left_hand
+
+    @property
+    def waist_indices(self) -> tuple[int, ...]:
+        """Return indices of ``waist_joints`` inside ``control_joints``."""
+        return tuple(
+            self.control_joints.index(name) for name in self.waist_joints
+        )
+
+    def build_hand_command(
+        self, side: str, closure: float
+    ) -> tuple[tuple[str, ...], np.ndarray]:
+        """Encode one hand closure command according to this robot profile."""
+        if self.hand_command_mode is HandCommandMode.GRIPPER_WITH_BINARY:
+            return gripper_hand_command(closure)
+        return hand_command_with_binary(side, closure)
 
     @property
     def topic_types(self) -> dict[str, str]:
@@ -195,7 +257,7 @@ _IO_HEAD = CameraProfile(
 X1_OLD = RobotProfile(
     name="X1_old",
     robot_name="hc_tj",
-    urdf=_ASSETS / "hc_tj_description/urdf/hc_tj_robot.urdf",
+    urdf=_X1_DEFAULT_URDF,
     reference_frame="zhi_Link",
     cameras=(
         replace(
@@ -238,8 +300,9 @@ X1L = replace(
         for column in ("head", "left_wrist", "right_wrist")
     ),
     state_order=None,
-    binary_hand_joint=None,
-    continuous_hand_joint=None,
+    control_joints=ARM_JOINT_NAMES + _X1L_WAIST_JOINTS,
+    default_joint_positions=None,
+    hand_command_mode=HandCommandMode.GRIPPER_WITH_BINARY,
 )
 
 
@@ -247,10 +310,8 @@ def _x1_camera_to_robot(
     message: Any, waist_positions: tuple[float, ...] | None
 ) -> np.ndarray:
     """Map head camera coordinates into zhi_Link using the measured waist."""
-    return np.linalg.inv(
-        parse_transform_stamped_extrinsics(
-            message, waist_positions=waist_positions
-        )
+    return x1_camera_to_zhi_transform(
+        message, waist_positions=waist_positions
     )
 
 
