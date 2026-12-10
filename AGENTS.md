@@ -5,6 +5,7 @@ Repository references live in `.agents/references/`.
 Repository skills live in `.agents/skills/`.
 Reusable agent-facing templates live in `.agents/templates/`.
 Local agent asset index lives in `.agents/README.md`.
+讲解代码性质的文档放在 `.know/`,不要放在 `doc`中
 
 ## Guidance Scope and Precedence
 

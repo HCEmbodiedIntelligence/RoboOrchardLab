@@ -16,84 +16,77 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# hc_tj：从 MCAP 到 HoloBrain 训练与离线推理
+# hc_tj：从 MCAP 转换到 HoloBrain 训练、导出与离线评测
 
-本文给出一条最短可复现链路：将一个或多个 hc_tj MCAP 转成 HoloBrain
-RODataset，启动训练，再用训练得到的 checkpoint 对指定 episode 做离线推理评测。
+本文汇总 `X1_io`、`X1_old`、`X1`、`X1L` 的 MCAP 数据转换，以及单头相机（`X1_io` / `X1_old` / `X1`）的训练、离线评测与模型导出命令。
 
 ## 1. 数据约定
 
-- 一个 MCAP 文件对应一个 episode。
-- 手臂状态来自 `joint_states`，监督动作来自 `joint_cmd`；左右末端开合状态
-  分别来自 `joint_cmd_finger_right` 和 `joint_cmd_finger_left`。
-- 保留双臂与末端共 16 维，顺序为右臂 `Joint1_R..Joint7_R, R_ban`，
-  再到左臂 `Joint1_L..Joint7_L, L_ban`；末端值 0 表示打开，1 表示闭合。
-- 训练相机只有头部相机 `head`，包含 RGB 和对齐深度。
-- 双臂 FK、相机外参和投影统一使用 `zhi_Link` 参考坐标系。
-- 必须使用 hc_tj 自身的 URDF，不能替换成 Agilex 或其他机器人的 URDF。
+- 一个 `.mcap` 文件对应一个 episode。
+- **源话题**：
+  - `X1_io`：`io_teleop/joint_states`、`io_teleop/joint_cmd`（无前导 `/`），双手 `/io_teleop/joint_cmd_finger_{right,left}`，相机 `/io_teleop/camera_head/{color,depth,calibration,extrinsics}`。
+  - `X1_old` / `X1` / `X1L`：`/observation/joint_states`、`/action/joint_states`，双手 `/action/{right_hand,left_hand}/joint_states`，相机 `/observation/cameras/<cam>/...`（`X1` 头相机支持 `camera_info` 与 `TransformStamped` `extrinsics`，自动兼容 `X1_old` 的 JSON `calibration` / `extrinsics`）。
+- **16 维关节契约**：`joints` 与 `actions` 列均固定保存为 `Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban`；手部二值状态 `0.0` 表示张开、`1.0` 表示闭合，同时写入 `joints` 和 `actions`。
+- **相机列与参考系**：`X1_io`、`X1_old`、`X1` 输出 `head`、`head_depth`（位姿参考系 `zhi_Link`）；`X1L` 额外输出 `left_wrist`、`left_wrist_depth`、`right_wrist`、`right_wrist_depth`（三路位姿参考系均为 `QG_Link`）。所有深度图须在采集端配准到本路 RGB 分辨率（`16UC1` PNG）。
 
-相关实现：
+相关文件：
+- `projects/holobrain/scripts/convert_hc_tj_mcap.py`
+- `projects/holobrain/scripts/hc_tj_mcap_profiles.py`
+- `robo_orchard_lab/dataset/hc_tj/hc_tj_ro_dataset.py`
+- `projects/holobrain/configs/config_hc_tj_ro_dataset.py`
+- `projects/holobrain/configs/config_holobrain_qwen_hc_tj.py`
 
-```text
-scripts/convert_hc_tj_mcap.py
-configs/config_hc_tj_ro_dataset.py
-configs/config_holobrain_qwen_hc_tj.py
-../../robo_orchard_lab/dataset/hc_tj/hc_tj_ro_dataset.py
-```
+## 2. 环境与路径准备
 
-## 2. 准备环境和路径
-
-从仓库根目录开始：
+从仓库根目录执行：
 
 ```bash
 conda activate holobrain
 
 export REPO_ROOT="$(pwd)"
-export MCAP_DIR="<包含一个或多个 .mcap 文件的目录>"
+export MCAP_DIR="<MCAP 录制目录或文件路径>"
 export QWEN_DIR="<Qwen2.5-VL-3B-Instruct 本地目录>"
-export PRETRAIN_CKPT="<HoloBrain Qwen 预训练 model.safetensors>"
+export PRETRAIN_CKPT="<HoloBrain Qwen 预训练 model.safetensors 路径>"
 
 cd "${REPO_ROOT}/projects/holobrain"
 ```
 
-离线运行要求 `QWEN_DIR` 和 `PRETRAIN_CKPT` 已经存在于本机。
-
 ## 3. 将 MCAP 转为 RODataset
 
-### 3.1 转换一个或多个 episode
+### 3.1 执行转换
 
-`--input` 支持文件、多个文件或目录；目录会递归查找小写 `.mcap` 文件。
-每个 MCAP 会写成一个独立 episode：
+以下命令均在 `projects/holobrain` 下运行。`--input` 支持一个或多个 `.mcap` 文件或目录（目录递归查找 `.mcap`）。同一批次共用 `--task-name`（默认 `hc_tj`）和必填的 `--instruction`。
+
+- **`X1_io`、`X1_old`、`X1`**（相机列一致，支持同批混转与自动识别）：
 
 ```bash
 python scripts/convert_hc_tj_mcap.py \
   --input "${MCAP_DIR}" \
   --output ./data/arrow_dataset/hc_tj \
-  --urdf ../../hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf \
-  --task-name hc_tj \
-  --instruction "<与轨迹一致的自然语言任务指令>" \
-  --recover-truncated
+  --instruction "grasp red snack"
 ```
 
-参数说明：
+- **`X1L`**（含双腕共 6 个相机列，必须单独转换到独立目录）：
 
-- `--instruction` 必填，并会作为训练语言指令写入每一帧。
-- `--recover-truncated` 只抢救完整 MCAP record，忽略损坏尾部，不修改源文件。
-- 输出目录已存在时，确认需要替换后增加 `--force-overwrite`。
-- 如果 MCAP 正常闭合，可以省略 `--recover-truncated`。
+```bash
+python scripts/convert_hc_tj_mcap.py \
+  --robot-type X1L \
+  --input ./data/mcap/x1l \
+  --output ./data/arrow_dataset/x1l \
+  --instruction "grasp red snack"
+```
 
-转换器以 RGB 时间戳为基准，最近邻同步深度、状态和动作。默认最大误差为：
+关键参数说明：
+- `--robot-type`：可选 `auto`（默认）、`X1_io`、`X1_old`、`X1`、`X1L`。
+- `--urdf`：可选覆盖写入 episode 元数据的 URDF。省略时 `X1` 系列优先读取 `hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf`（不存在时回退 `projects/holobrain/assets/hc_tj_robot.urdf`），`X1L` 默认读取 `hc_assets/X1L.SLDASM/urdf/X1L.SLDASM.urdf`。
+- `--recover-truncated`：当 MCAP 异常断电缺少尾部 Footer 时，在临时副本中仅恢复已完整写入的顶层 record，不修改源文件。
+- `--force-overwrite`：转换全部成功后通过临时 staging 目录原子替换已存在的输出目录。
 
-- 深度 50 ms；
-- `joint_states` 20 ms；
-- `joint_cmd` 20 ms；
-- 左右 `joint_cmd_finger_*` 150 ms。
-
-超限帧会被丢弃并记录在报告中。
+同步容差（以每帧头部 RGB 为基准，任一必需流超差则丢弃该帧）：双臂状态/动作 `20 ms`，双手动作 `150 ms`，各相机深度与本路 RGB `50 ms`；`X1L` 双腕 RGB 与头部 RGB `50 ms`，`X1L` 各路内外参逐帧匹配 `20 ms`（`X1` 系列头相机内外参在整段 episode 内校验恒定后复用）。转换器实现细节见 `../../.know/hc_tj_mcap_converter_design.md`。
 
 ### 3.2 检查转换结果
 
-输出目录应至少包含：
+输出目录结构：
 
 ```text
 data/arrow_dataset/hc_tj/
@@ -104,25 +97,22 @@ data/arrow_dataset/hc_tj/
 └── *.arrow
 ```
 
-快速检查：
+查看审计报告：
 
 ```bash
-python own_test/test_hc_tj_ro_dataset.py
+python -m json.tool ./data/arrow_dataset/hc_tj/conversion_report.json
 ```
 
-重点查看 `conversion_report.json` 中的：
+重点核对 `episode_count`、`total_frames`，以及每条 episode 的 `robot_type`、`recovery.recovered`、`frames.output_frames`、`frames.dropped_by_reason` 和 `frames.nearest_neighbor_error_ms`。
 
-- `episode_count` 和 `total_frames`；
-- 每个 episode 的源 MCAP、SHA-256 和输出帧数；
-- `recovery` 是否发生尾部恢复；
-- 各话题消息数、同步误差和丢帧原因。
+## 4. 配置数据集路径并启动训练
 
-## 4. 启动训练
+> [!IMPORTANT]
+> 训练前请打开 `configs/config_hc_tj_ro_dataset.py`，确认 `dataset_config` 中目标数据集项（如 `"hc_tj"` 或 `"dev_test"`）的 `"data_paths"` 指向第 3 节生成的 RODataset 目录（支持具体路径或 glob 通配）。`configs/config_holobrain_qwen_hc_tj.py` 默认设置 `training_datasets=["dev_test"]`、`deploy_datasets=["dev_test"]`，可在 `--kwargs` 中按需覆盖为 `["hc_tj"]`。
 
-### 4.1 先运行一步 smoke test
+### 4.1 单步 Smoke Test
 
-当前深度损失使用普通 BCE；不要设置
-`ACCELERATE_MIXED_PRECISION=bf16`，否则 PyTorch autocast 会拒绝该算子。
+深度损失包含普通 BCE 算子，请勿设置 `ACCELERATE_MIXED_PRECISION=bf16`。
 
 ```bash
 HF_HUB_OFFLINE=1 \
@@ -130,21 +120,18 @@ TRANSFORMERS_OFFLINE=1 \
 python scripts/train.py \
   --config configs/config_holobrain_qwen_hc_tj.py \
   --workspace ./workspace/hc_tj_smoke \
-  --kwargs "{\
-    \"vlm_pretrain\":\"${QWEN_DIR}\",\
-    \"checkpoint\":\"${PRETRAIN_CKPT}\",\
-    \"max_step\":1,\
-    \"step_log_freq\":1,\
-    \"save_step_freq\":1,\
-    \"batch_size\":1\
+  --kwargs "{
+    \"training_datasets\":[\"hc_tj\"],
+    \"deploy_datasets\":[\"hc_tj\"],
+    \"vlm_pretrain\":\"${QWEN_DIR}\",
+    \"checkpoint\":\"${PRETRAIN_CKPT}\",
+    \"max_step\":1,
+    \"step_log_freq\":1,
+    \"save_step_freq\":1,
+    \"batch_size\":1,
+    \"num_workers\":0
   }"
 ```
-
-日志应显示：
-
-- `training_datasets: ["hc_tj"]`；
-- checkpoint 的 `missing_keys` 和 `unexpected_keys` 均为 0；
-- 完成至少一个训练 step 并保存 checkpoint。
 
 ### 4.2 正式训练
 
@@ -154,33 +141,31 @@ TRANSFORMERS_OFFLINE=1 \
 python scripts/train.py \
   --config configs/config_holobrain_qwen_hc_tj.py \
   --workspace ./workspace/hc_tj_train \
-  --kwargs "{\
-    \"vlm_pretrain\":\"${QWEN_DIR}\",\
-    \"checkpoint\":\"${PRETRAIN_CKPT}\",\
-    \"batch_size\":1,\
-    \"max_step\":100000,\
-    \"step_log_freq\":50,\
-    \"save_step_freq\":5000\
+  --kwargs "{
+    \"training_datasets\":[\"hc_tj\"],
+    \"deploy_datasets\":[\"hc_tj\"],
+    \"vlm_pretrain\":\"${QWEN_DIR}\",
+    \"checkpoint\":\"${PRETRAIN_CKPT}\",
+    \"batch_size\":1,
+    \"max_step\":100000,
+    \"step_log_freq\":50,
+    \"save_step_freq\":5000
   }"
 ```
 
-这里的网络监督目标是未来 64 步、16 维的双臂绝对目标关节角与二值末端状态，
-不是头部相机坐标系下的末端位姿变化量。模型内部会按 hc_tj URDF 做 FK，
-用于几何特征和 FK loss。
+模型监督目标为未来 `64 步`（`30 Hz`）的 16 维双臂绝对关节角与二值手部状态，内部结合 `hc_tj_robot.urdf` 计算双臂正运动学几何特征与 FK loss。
 
-训练 checkpoint 目录中会包含 `model.safetensors`。离线评测需要传入这个文件，
-而不是 checkpoint 目录：
+## 5. 离线推理评测与部署模型导出
+
+训练保存的 checkpoint 目录下包含 `model.safetensors`，评测与导出均需传入该文件路径（而非目录）：
 
 ```bash
 export TRAINED_CKPT="<训练 checkpoint 目录>/model.safetensors"
 ```
 
-## 5. 使用 RODataset 做离线推理评测
+### 5.1 使用 `train.py --eval_only` 离线评测
 
-`train.py --eval_only` 会执行扩散推理，并把预测关节轨迹与数据中的真实
-`joint_cmd` 比较；不会更新模型参数。
-
-### 5.1 评测全部 episode
+评测全部 episode：
 
 ```bash
 HF_HUB_OFFLINE=1 \
@@ -189,57 +174,37 @@ python scripts/train.py \
   --config configs/config_holobrain_qwen_hc_tj.py \
   --workspace ./workspace/hc_tj_eval_all \
   --eval_only \
-  --kwargs "{\
-    \"vlm_pretrain\":\"${QWEN_DIR}\",\
-    \"checkpoint\":\"${TRAINED_CKPT}\",\
-    \"validation_datasets\":[\"hc_tj\"],\
-    \"batch_size\":1\
+  --kwargs "{
+    \"vlm_pretrain\":\"${QWEN_DIR}\",
+    \"checkpoint\":\"${TRAINED_CKPT}\",
+    \"validation_datasets\":[\"hc_tj\"],
+    \"batch_size\":1
   }"
 ```
 
-### 5.2 只评测指定 episode
+若只需评测指定 episode（从 `0` 开始编号，不允许空列表、重复或越界），在 `--kwargs` 中增加 `"validation_episode_indices":[1,8]`。评测会输出 `16`、`32`、`64` 步预测跨度下的 `average_joint` / `final_joint`、`average_xyz` / `final_xyz`、`average_quat` / `final_quat` 与 `jerk` / `jerk_xyz`。
 
-episode 编号从 0 开始。例如只评测编号为 1 和 8 的两个 episode：
+### 5.2 导出真机推理模型
+
+`config_holobrain_qwen_hc_tj.py` 已内置 `RTCInferencePlugin` 配置，导出后可直接用于 `inference_server.py` 与 `start_hc_tj_ros_local.sh`：
 
 ```bash
 HF_HUB_OFFLINE=1 \
 TRANSFORMERS_OFFLINE=1 \
-python scripts/train.py \
+python scripts/export.py \
   --config configs/config_holobrain_qwen_hc_tj.py \
-  --workspace ./workspace/hc_tj_eval_ep_1_8 \
-  --eval_only \
-  --kwargs "{\
-    \"vlm_pretrain\":\"${QWEN_DIR}\",\
-    \"checkpoint\":\"${TRAINED_CKPT}\",\
-    \"validation_datasets\":[\"hc_tj\"],\
-    \"validation_episode_indices\":[1,8],\
-    \"batch_size\":1\
+  --workspace ./workspace/hc_tj_export \
+  --kwargs "{
+    \"deploy_datasets\":[\"hc_tj\"],
+    \"vlm_pretrain\":\"${QWEN_DIR}\",
+    \"checkpoint\":\"${TRAINED_CKPT}\"
   }"
 ```
 
-空列表、重复编号、负数和越界编号会直接报错。选择多个 episode 时，指标会在
-这些 episode 的全部帧上汇总；如果需要逐 episode 指标，应每次只传一个编号并
-分别运行。
+导出的模型目录位于 `./workspace/hc_tj_export/model`（内含 `model.config.json`、`model.safetensors`、`urdf/` 及 `hc_tj.config.json`）。
 
-评测输出包括 16、32、64 步预测长度下的：
+## 6. 注意事项
 
-- `average_joint`、`final_joint`：关节角误差；
-- `average_xyz`、`final_xyz`：FK 后的位置误差；
-- `average_quat`、`final_quat`：FK 后的姿态误差；
-- `jerk`、`jerk_xyz`：关节和空间轨迹平滑度。
-
-## 6. 结果解释与常见问题
-
-1. **训练集评测不等于泛化能力。** 如果评测使用的就是训练数据，结果只能用于
-   检查数据链路、收敛和过拟合情况。正式实验应单独转换未参与训练的 MCAP，
-   并注册为独立验证数据集。
-2. **不要使用错误 URDF。** hc_tj 的关节顺序、限位、FK 索引和 `zhi_Link`
-   外参都依赖 `hc_tj_robot.urdf`。
-3. **不要把 checkpoint 目录传给 `checkpoint`。** 应传具体的
-   `model.safetensors`。
-4. **离线模式仍需要 Qwen 基础权重。** 训练 checkpoint 不包含冻结的
-   `vlm.*` 参数，推理时会从 `QWEN_DIR` 重新加载。
-5. **显存占用较低是正常的。** 当前配置从 Qwen2.5-VL-3B 初始化，但只保留
-   1 层语言 Transformer，并冻结 VLM；batch size 为 1 的纯推理通常只需约
-   3 GiB 显存。
-
+1. **独立验证集**：在训练集上跑 `--eval_only` 仅能验证数据链路与拟合程度，评估泛化需单独转换未参与训练的 MCAP 并在 `config_hc_tj_ro_dataset.py` 中注册。
+2. **基础 VLM 权重**：`freeze_vlm=True` 时训练保存的 `model.safetensors` 不含冻结的 `vlm.*` 权重，离线评测与导出仍需提供本地 `QWEN_DIR`（在 `export.py` 导出目录中才会合并保存完整推理权重）。
+3. **URDF 一致性**：关节归一化参数 `joint_scale_shift`、FK 链索引和 `T_base2world`（零位 `base_link -> zhi_Link`）均由 `hc_tj_robot.urdf` 动态解析，切勿混用其他机型 URDF。

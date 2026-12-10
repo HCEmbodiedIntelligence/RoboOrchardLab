@@ -31,12 +31,17 @@ from dataset_factory import (
 __all__ = ["build_datasets", "build_processors", "build_transforms"]
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-_URDF_PATH = (
+_ASSET_URDF_PATH = (
     _REPO_ROOT
     / "hc_assets"
     / "hc_tj_description"
     / "urdf"
     / "hc_tj_robot.urdf"
+)
+_URDF_PATH = (
+    _ASSET_URDF_PATH
+    if _ASSET_URDF_PATH.is_file()
+    else _REPO_ROOT / "projects" / "holobrain" / "assets" / "hc_tj_robot.urdf"
 )
 _ARM_ONLY_DATASET_PATH = (
     Path(__file__).resolve().parents[1] / "data" / "arrow_dataset" / "hc_tj"

@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -31,8 +32,11 @@ from projects.holobrain.scripts import hc_tj_async_client as client
 from projects.holobrain.scripts.hc_tj_async_core import (
     CONTROL_JOINT_NAMES,
     TimedValue,
+    hand_command,
 )
-from projects.holobrain.scripts.hc_tj_motion import MotionInterface
+from projects.holobrain.scripts.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS as DEFAULT_JOINT_POSITIONS,
+)
 
 
 class TestContinuousExecution:
@@ -41,9 +45,11 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(config(enable_control=True))
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
-        node._reset_complete = node._received_action_chunk = True
+        node = ros.create(
+            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+        )
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
+        node._reset_complete = True
         node.limiter.reset(q[:14])
         actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         actions[:, 0] += 1
@@ -52,7 +58,9 @@ class TestContinuousExecution:
             clock[0] += 0.01
             feedback(node, ros)
             node._control_tick()
-        output = node.publishers[node.config.joint_command_topic].messages
+        output = node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
         before = output[-1].position[0]
         clock[0] += 0.02
         feedback(node, ros)
@@ -76,19 +84,24 @@ class TestContinuousExecution:
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
         node = ros.create(
-            config(enable_control=True, inference_hz=inference_hz)
+            config(
+                enable_control=True,
+                inference_hz=inference_hz,
+                max_arm_velocity_rad_s=0.25,
+            )
         )
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         feedback(node, ros)
         node._reset_complete = True
         node.limiter.reset(q[:14])
-        node._received_action_chunk = True
         node._native_started = clock[0]
         actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         actions[:, 0] += 0.15
         node._native_actions = actions
         node._last_request = clock[0]
-        output = node.publishers[node.config.joint_command_topic].messages
+        output = node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
         for tick in range(101):
             clock[0] = 100 + tick * 0.01
             # Deliberately keep measured feedback behind the commands.
@@ -114,10 +127,12 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(config(enable_control=True))
+        node = ros.create(
+            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+        )
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
-        node._reset_complete = node._received_action_chunk = True
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
+        node._reset_complete = True
         node.limiter.reset(q[:14])
         actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         actions[:, 0] += np.arange(64) / 30 * 0.1
@@ -139,7 +154,9 @@ class TestContinuousExecution:
         assert captured[0][0][0] == pytest.approx(remaining[0, 0])
         assert captured[0][1] == pytest.approx(0.125)
         # A delayed tick advances trajectory time, not just one array index.
-        output = node.publishers[node.config.joint_command_topic].messages
+        output = node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
         assert output[-1].position[0] - output[-2].position[0] <= 0.0025
 
     def test_full_response_age_preserves_phase(self, config, ros, monkeypatch):
@@ -147,7 +164,7 @@ class TestContinuousExecution:
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
         node = ros.create(config())
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         actions[:, 0] += np.arange(64) / 30 * 0.1
         node._future = Future()
@@ -165,8 +182,8 @@ class TestContinuousExecution:
     ):
         node = ros.create(config(enable_control=True, inference_hz=30))
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
-        node._reset_complete = node._received_action_chunk = True
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
+        node._reset_complete = True
         node.limiter.reset(q[:14])
         node._native_actions = np.r_[q[:7], 0, q[7:14], 0][None, :]
         node._native_started = time.monotonic()
@@ -198,7 +215,11 @@ class TestContinuousExecution:
             node._inference_tick()
             assert node._future is pending
             assert (
-                len(node.publishers[node.config.joint_command_topic].messages)
+                len(
+                    node.publishers[
+                        node.config.robot_profile.joint_command
+                    ].messages
+                )
                 == 1
             )
             assert len(workers) == 1
@@ -213,10 +234,10 @@ class TestContinuousExecution:
         node = ros.create(config(enable_dagger=True, control_token="x" * 16))
         send_state(node, ros)
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node.limiter.reset(q[:14] + 0.1)
         node.limiter.step(q[:14] + 1, 0.01)
-        node._received_action_chunk = True
+        node._native_actions = np.zeros((1, 16))
         node.now_ns += 1
         send_state(node, ros, "HOLD", 2)
         node.now_ns += 1
@@ -246,7 +267,7 @@ class TestContinuousExecution:
         send_state(node, ros)
         node._gate.resume_started -= 0.001
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         snapshot = tuple(
             TimedValue(node.now_ns + 1, None, time.monotonic())
             for _ in range(3)
@@ -404,8 +425,11 @@ def ros(monkeypatch):
             ),
         ),
         "sensor_msgs.msg": SimpleNamespace(
-            JointState=Message, CompressedImage=Message
+            JointState=Message,
+            CompressedImage=Message,
+            CameraInfo=Message,
         ),
+        "geometry_msgs.msg": SimpleNamespace(TransformStamped=Message),
         "std_msgs.msg": SimpleNamespace(String=Message),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -420,41 +444,6 @@ def ros(monkeypatch):
     yield SimpleNamespace(create=create, Message=Message)
     for node in nodes:
         node.destroy_node()
-
-
-def motion_info():
-    groups = {}
-    for group, prefix, count in (
-        ("right_arm", "right_joint_", 7),
-        ("left_arm", "left_joint_", 7),
-        ("waist", "waist_joint_", 3),
-    ):
-        groups[group] = dict(
-            joint_names=[f"{prefix}{i}" for i in range(1, count + 1)],
-            units=["rad"] * count,
-            limits=[dict(lower=-4, upper=4)] * count,
-            endpoints=(
-                {
-                    kind: f"/control/motion/{group}/{kind}"
-                    for kind in (
-                        "servo_j",
-                        "servo_p",
-                        "move_j",
-                        "move_l",
-                        "move_p",
-                    )
-                }
-                if group != "waist"
-                else {}
-            ),
-        )
-    return dict(
-        schema="hc-robot-api/v1",
-        profile_id="x1",
-        revision="profile-a",
-        groups=groups,
-        servo=dict(servo_lease_ms=100),
-    )
 
 
 def send_state(node, ros, state="AUTO", epoch=1, dagger_enabled=True):
@@ -477,17 +466,19 @@ def send_state(node, ros, state="AUTO", epoch=1, dagger_enabled=True):
 
 def feedback(node, ros, names=CONTROL_JOINT_NAMES):
     msg = ros.Message()
-    msg.name, msg.position = list(names), list(client.DEFAULT_JOINT_POSITIONS)
+    msg.name, msg.position = list(names), list(DEFAULT_JOINT_POSITIONS)
     msg.header.stamp = node.get_clock().now().to_msg()
     node._on_joints(msg)
 
 
 class TestFeedbackRecovery:
-    def test_legacy_dagger_tracks_at_the_middleware_speed(
+    def test_dagger_tracks_at_the_middleware_speed(
         self, config, ros, monkeypatch
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
+        profile = replace(client.X1_REAL, dagger_arm_velocity_rad_s=1.0)
+        assert client.X1_REAL.dagger_arm_velocity_rad_s == 3.0
         node = ros.create(
             config(
                 enable_control=True,
@@ -495,11 +486,14 @@ class TestFeedbackRecovery:
                 control_token="x" * 16,
                 max_arm_velocity_rad_s=2.0,
                 first_point_jump_rad=1.0,
+                robot_profile=profile,
             )
         )
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         measured = q.copy()
-        output = node.publishers[node.config.joint_command_topic].messages
+        output = node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
         action = np.r_[q[:7], 0, q[7:14], 0]
         for tick in range(180):
             clock[0] = 100.0 + tick * 0.01
@@ -507,9 +501,7 @@ class TestFeedbackRecovery:
             send_state(node, ros)
             if tick >= 14:
                 desired = output[tick - 14].position[3]
-                measured[3] += np.clip(
-                    desired - measured[3], -0.01, 0.01
-                )
+                measured[3] += np.clip(desired - measured[3], -0.01, 0.01)
             state = ros.Message()
             state.name = list(CONTROL_JOINT_NAMES)
             state.position = measured.tolist()
@@ -549,19 +541,18 @@ class TestFeedbackRecovery:
                 control_token="x" * 16,
             )
         )
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         safe = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         far = safe.copy()
         far[:, 3] += 0.60
         old = Future()
         send_state(node, ros)
         node._native_actions = far
-        node._received_action_chunk = True
         node._native_started = clock[0]
         node._future, node._future_window = old, node._control_window
         node.limiter.reset(q[:14])
-        node.limiter.previous[3] += 0.2999
-        node.limiter.previous_velocity[3] = 0.25
+        node.limiter.previous_command[3] += 0.2999
+        node.limiter.previous_command_velocity[3] = 0.25
         feedback(node, ros)
         node._control_tick()
 
@@ -570,7 +561,6 @@ class TestFeedbackRecovery:
         assert node._gate.snapshot()["reason"] == "target_tracking_error"
         assert node._native_actions is None
         assert node._future_window == ""
-        assert not node._received_action_chunk
         assert not node._gate.snapshot()["allowed"]
         assert all(not pub.messages for pub in node.publishers.values())
         old.set_result((far, 0.01))
@@ -602,7 +592,9 @@ class TestFeedbackRecovery:
         node._future.set_result((safe, 0.01))
         node._inference_tick()
         node._control_tick()
-        messages = node.publishers[node.config.joint_command_topic].messages
+        messages = node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
         assert len(messages) == 1
         assert messages[0].position[3] == pytest.approx(q[3] + 0.0001)
 
@@ -620,7 +612,6 @@ class TestFeedbackRecovery:
         send_state(node, ros)
         feedback(node, ros)
         node._native_actions = np.zeros((12, 16))
-        node._received_action_chunk = True
         node.now_ns += 1_000_000
         msg = ros.Message()
         owner = node._gate.snapshot()["ownership"]
@@ -653,15 +644,14 @@ class TestFeedbackRecovery:
         )
         send_state(node, ros)
         feedback(node, ros)
-        node._received_action_chunk = True
         node._native_actions = np.zeros((12, 16))
-        clock[0] += 0.3
+        clock[0] += 0.65
         node._control_tick()
         node._inference_tick()
         assert node.fault is None
         assert "joint feedback is stale:" in node._feedback_pause
         assert node._feedback_timing["source_age_ms"] == 0
-        assert node._feedback_timing["receive_age_ms"] == 300
+        assert node._feedback_timing["receive_age_ms"] == 650
         assert node._native_actions is None
         assert node._inference_wait == "feedback_recovery_requires_manual"
         assert all(not pub.messages for pub in node.publishers.values())
@@ -682,11 +672,10 @@ class TestFeedbackRecovery:
         )
         send_state(node, ros)
         feedback(node, ros)
-        q = np.array(client.DEFAULT_JOINT_POSITIONS)
+        q = np.array(DEFAULT_JOINT_POSITIONS)
         chunk = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
         node._native_actions = chunk
         node._native_started = clock[0]
-        node._received_action_chunk = True
         old = Future()
         node._future = old
         node._future_window = node._control_window
@@ -699,7 +688,6 @@ class TestFeedbackRecovery:
         )
         assert node._feedback_timing["receive_age_ms"] == 0
         assert node._native_actions is None
-        assert not node._received_action_chunk
         assert node._latency_ewma is None
         old.set_result((chunk, 0.01))
 
@@ -742,7 +730,9 @@ class TestFeedbackRecovery:
         node._control_tick()
         assert node._diagnostic_counts["chunks_accepted"] == 1
         assert node._diagnostic_counts["limiter_resets"] == 1
-        assert node.publishers[node.config.joint_command_topic].messages
+        assert node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
 
     def test_stalled_or_recurrent_feedback_clears_manual_ack(
         self, config, ros, monkeypatch
@@ -790,7 +780,7 @@ class TestFeedbackRecovery:
         )
         send_state(node, ros)
         feedback(node, ros)
-        node.now_ns += 500_000_000
+        node.now_ns += 700_000_000
         node._future = Future()
         node._future_window = node._control_window
         node._future_observed_s = time.monotonic()
@@ -799,6 +789,45 @@ class TestFeedbackRecovery:
         assert node.fault is None
         assert node._feedback_pause is not None
         assert node._native_actions is None
+
+    def test_manual_heartbeats_during_pause_and_repeated_faults_do_not_spam(
+        self, config, ros, monkeypatch
+    ):
+        clock = [100.0]
+        monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
+        node = ros.create(
+            config(
+                enable_control=True,
+                enable_dagger=True,
+                control_token="x" * 16,
+            )
+        )
+        send_state(node, ros)
+        node._pause_feedback(client._FeedbackTimingError("timing"))
+        node.now_ns += 1_000_000
+        send_state(node, ros, "MANUAL", 2)
+        baseline_changes = node._diagnostic_counts["authority_changes"]
+        baseline_revision = node._gate._revision
+        for _ in range(10):
+            clock[0] += 0.02
+            node.now_ns += 20_000_000
+            feedback(node, ros)
+            send_state(node, ros, "MANUAL", 2)
+            node._control_tick()
+            node._inference_tick()
+            node._log_diagnostics()
+        assert node._diagnostic_counts["authority_changes"] == baseline_changes
+        assert node._gate._revision == baseline_revision
+
+        node._latch_fault("first fault")
+        after_first_fault = node._diagnostic_counts["authority_changes"]
+        fault_window = node._control_window
+        node._latch_fault("second fault")
+        assert node._diagnostic_counts["repeated_faults"] == 1
+        assert (
+            node._diagnostic_counts["authority_changes"] == after_first_fault
+        )
+        assert node._control_window == fault_window
 
 
 class TestInferenceRequest:
@@ -861,144 +890,54 @@ class TestInterfaceConfig:
     def test_joint_history_does_not_queue_commands(self, ros, config):
         cfg = config(enable_control=True)
         node = ros.create(cfg)
-        joint_qos = node.subscriptions[cfg.joint_state_topic][2]
-        assert joint_qos.reliability == "best_effort"
-        assert joint_qos.depth == 10
-        assert node.subscription_groups[cfg.joint_state_topic] is not None
+        joint_qos = node.subscriptions[cfg.robot_profile.joint_state][2]
+        assert joint_qos.reliability == "reliable"
+        assert joint_qos.depth == 100
+        assert node.publishers[cfg.robot_profile.joint_command].qos.depth == 1
         assert (
-            node.subscription_groups[cfg.joint_state_topic]
-            is not node.subscription_groups[cfg.color_topic]
+            node.subscriptions[cfg.robot_profile.cameras[0].color][2].depth
+            == 1
         )
-        assert node.publishers[cfg.joint_command_topic].qos.depth == 1
-        assert node.subscriptions[cfg.color_topic][2].depth == 1
 
     def test_observations_use_standard_robot_api_topics(self, config):
         cfg = config()
-        assert cfg.color_topic == "/observation/cameras/head/color/compressed"
-        assert cfg.depth_topic == "/observation/cameras/head/depth/compressed"
-        assert cfg.calibration_topic == "/observation/cameras/head/calibration"
-        assert cfg.extrinsics_topic == "/observation/cameras/head/extrinsics"
-        assert cfg.joint_state_topic == "/observation/joint_states"
-        assert cfg.joint_command_topic == "/hc_teleop/joint_cmd"
-        assert cfg.right_hand_topic == "/hc_teleop/joint_cmd_finger_right"
+        assert (
+            cfg.robot_profile.cameras[0].color
+            == "/observation/cameras/head/color/compressed"
+        )
+        assert (
+            cfg.robot_profile.cameras[0].depth
+            == "/observation/cameras/head/depth/compressed"
+        )
+        assert (
+            cfg.robot_profile.cameras[0].calibration
+            == "/observation/cameras/head/camera_info"
+        )
+        assert (
+            cfg.robot_profile.cameras[0].extrinsics
+            == "/observation/cameras/head/extrinsics"
+        )
+        assert cfg.robot_profile.joint_state == "/observation/joint_states"
+        assert cfg.robot_profile.joint_command == "/hc_teleop/joint_cmd"
+        assert (
+            cfg.robot_profile.right_hand == "/hc_teleop/joint_cmd_finger_right"
+        )
         assert cfg.control_hz == 100
-
-    def test_motion_requires_explicit_identity_mapping(self, config):
-        with pytest.raises(ValueError, match="identity mapping"):
-            config(robot_interface="hc_motion")
-        cfg = config(robot_interface="hc_motion", motion_identity_mapping=True)
-        assert cfg.joint_state_topic == "/observation/joint_states"
-        assert cfg.color_topic == config().color_topic
 
     def test_dagger_requires_token_and_v2(self, config):
         with pytest.raises(ValueError, match="control_token"):
             config(enable_dagger=True)
 
-
-class TestMotionBoundary:
-    def test_named_mapping_preserves_right_left_waist(self):
-        motion = MotionInterface.from_info(
-            motion_info(), identity_mapping=True
-        )
-        names = list(motion.joint_names)
-        assert motion.feedback(
-            names[::-1], list(range(17))[::-1]
-        ).tolist() == list(range(17))
-        with pytest.raises(ValueError, match="waist"):
-            motion.feedback(names[:14], [0] * 14)
-        commands = motion.commands(np.arange(14) / 10)
-        assert commands[0][1][0] == "right_joint_1"
-        assert commands[1][2][0] == 0.7
-        assert "move_l" in motion.capabilities["left_arm"]
-
-    @pytest.mark.parametrize("problem", ["duplicate", "nan", "length"])
-    def test_invalid_named_feedback_is_rejected(self, problem):
-        motion = MotionInterface.from_info(
-            motion_info(), identity_mapping=True
-        )
-        names, positions = list(motion.joint_names), [0.0] * 17
-        if problem == "duplicate":
-            names[-1] = names[0]
-        elif problem == "nan":
-            positions[0] = np.nan
-        else:
-            positions.pop()
-        with pytest.raises(ValueError):
-            motion.feedback(names, positions)
-
-    def test_rejects_unknown_profile_and_bad_units(self):
-        info = motion_info()
-        info["profile_id"] = "other"
-        with pytest.raises(ValueError):
-            MotionInterface.from_info(info, identity_mapping=True)
-        info = motion_info()
-        info["groups"]["left_arm"]["units"][0] = "deg"
-        with pytest.raises(ValueError):
-            MotionInterface.from_info(info, identity_mapping=True)
-
-    def test_motion_creates_only_discovered_servoj_publishers(
-        self, config, ros
-    ):
-        node = ros.create(
-            config(
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
-                enable_control=True,
-            )
-        )
-        assert not node.publishers
-        msg = ros.Message()
-        msg.data = json.dumps(motion_info())
-        node._on_robot_info(msg)
-        assert set(node.publishers) == set(node._motion.topics)
-        feedback(node, ros, node._motion.joint_names)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
-        node.limiter.reset(q[:14])
-        node._native_actions = np.r_[q[:7], 0, q[7:14], 0][None, :]
-        node._control_tick()
-        assert node.fault is None
-        assert all(len(pub.messages) == 1 for pub in node.publishers.values())
-        assert all(
-            len(pub.messages[0].name) == 7 for pub in node.publishers.values()
-        )
-        for offset, topic in zip((0, 7), node._motion.topics, strict=True):
-            command = node.publishers[topic].messages[0]
-            assert command.name == list(
-                node._motion.joint_names[offset : offset + 7]
-            )
-            np.testing.assert_allclose(
-                command.position, q[offset : offset + 7]
-            )
-            assert command.header.stamp.sec == 1
-            assert command.header.stamp.nanosec == 0
-
     def test_dry_run_has_no_publishers(self, config, ros):
-        for motion in (False, True):
-            node = ros.create(
-                config(
-                    robot_interface="hc_motion" if motion else "legacy",
-                    motion_identity_mapping=motion,
-                )
-            )
-            if motion:
-                msg = ros.Message()
-                msg.data = json.dumps(motion_info())
-                node._on_robot_info(msg)
-            assert not node.publishers
+        node = ros.create(config())
+        assert not node.publishers
 
-    def test_competing_motion_publisher_blocks_arm_output(self, config, ros):
-        node = ros.create(
-            config(
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
-                enable_control=True,
-            )
-        )
-        msg = ros.Message()
-        msg.data = json.dumps(motion_info())
-        node._on_robot_info(msg)
+    def test_competing_publisher_blocks_output(self, config, ros):
+        cfg = config(enable_control=True)
+        node = ros.create(cfg)
+        node._reset_complete = True
         node._native_actions = np.zeros((1, 16))
-        node.competitors[node._motion.topics[0]] = [
+        node.competitors[cfg.robot_profile.command_topics[0]] = [
             SimpleNamespace(node_name="other", node_namespace="/")
         ]
         node._control_tick()
@@ -1012,28 +951,34 @@ def test_legacy_reset_and_hand_output_are_preserved(config, ros):
     feedback(node, ros)
     node._control_tick()
     assert node._reset_complete
-    assert len(node.publishers[cfg.joint_command_topic].messages) == 1
-    initial = node.publishers[cfg.joint_command_topic].messages[0]
+    assert len(node.publishers[cfg.robot_profile.joint_command].messages) == 1
+    initial = node.publishers[cfg.robot_profile.joint_command].messages[0]
     assert initial.name == list(CONTROL_JOINT_NAMES)
-    assert initial.position == list(client.DEFAULT_JOINT_POSITIONS)
-    assert not node.publishers[cfg.right_hand_topic].messages
-    q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+    assert initial.position == list(DEFAULT_JOINT_POSITIONS)
+    assert not node.publishers[cfg.robot_profile.right_hand].messages
+    q = np.asarray(DEFAULT_JOINT_POSITIONS)
     node._native_actions = np.r_[q[:7], 0.49, q[7:14], 0.5][None, :]
-    node._received_action_chunk = True
     node._control_tick()
     assert node.fault is None
     assert (
-        len(node.publishers[cfg.right_hand_topic].messages[0].position) == 11
+        len(node.publishers[cfg.robot_profile.right_hand].messages[0].position)
+        == 11
     )
-    assert node.publishers[cfg.right_hand_topic].messages[0].position[-1] == 0
-    assert node.publishers[cfg.left_hand_topic].messages[0].position[-1] == 1
+    assert (
+        node.publishers[cfg.robot_profile.right_hand].messages[0].position[-1]
+        == 0
+    )
+    assert (
+        node.publishers[cfg.robot_profile.left_hand].messages[0].position[-1]
+        == 1
+    )
     assert node._right_hand_observation == 0.49
 
 
-class TestStandardGripperFields:
+class TestFingerCommands:
     @pytest.mark.parametrize("dagger", [False, True])
     @pytest.mark.parametrize("closure", [0.0, 0.1, 0.49, 0.5, 1.0, 1.1])
-    def test_model_fields_preserve_arm_waist_and_finger_targets(
+    def test_model_fields_preserve_arm_and_waist_targets(
         self, config, ros, monkeypatch, dagger, closure
     ):
         clock = [100.0]
@@ -1046,14 +991,14 @@ class TestStandardGripperFields:
         node = ros.create(cfg)
         if dagger:
             send_state(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         q[14:] = [0.13, 0.27, 0.39]
-        node._reset_complete = node._received_action_chunk = True
+        node._reset_complete = True
         node.limiter.reset(q[:14])
         action = np.r_[q[:7], closure, q[7:14], 0.6]
         node._native_actions = action[None, :].copy()
         node._native_started = clock[0]
-        for tick in range(1, 11):
+        for _ in range(10):
             clock[0] += 0.01
             node.now_ns += 10_000_000
             state = ros.Message()
@@ -1062,21 +1007,15 @@ class TestStandardGripperFields:
             node._on_joints(state)
             node._control_tick()
             assert node.fault is None
-            combined = node.publishers[cfg.joint_command_topic].messages[-1]
-            assert combined.name == list(CONTROL_JOINT_NAMES) + [
-                "R_ban",
-                "L_ban",
-            ]
-            # Preserve all existing arm and measured-waist command values.
-            np.testing.assert_array_equal(combined.position[:17], q)
-            expected = np.minimum(
-                np.clip([closure, 0.6], 0, 1) * 1.5707, tick * 0.035
-            )
-            np.testing.assert_allclose(combined.position[17:], expected)
+            combined = node.publishers[
+                cfg.robot_profile.joint_command
+            ].messages[-1]
+            assert combined.name == list(CONTROL_JOINT_NAMES)
+            np.testing.assert_array_equal(combined.position, q)
         np.testing.assert_array_equal(node._native_actions[0], action)
 
     @pytest.mark.parametrize("dagger", [True, False])
-    def test_dagger_hand_commands_append_their_own_binary_label(
+    def test_hand_commands_append_their_own_binary_label(
         self, config, ros, dagger
     ):
         cfg = config(
@@ -1087,8 +1026,8 @@ class TestStandardGripperFields:
         node = ros.create(cfg)
         if dagger:
             send_state(node, ros)
-        node._reset_complete = node._received_action_chunk = True
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        node._reset_complete = True
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node.limiter.reset(q[:14])
         for tick, (right, left) in enumerate([(0, 1), (1, 0), (0.49, 0.5)], 1):
             node.now_ns += 10_000_000
@@ -1097,18 +1036,16 @@ class TestStandardGripperFields:
             node._native_started = time.monotonic()
             node._control_tick()
             assert node.fault is None
-            for side, value, topic, label in (
-                ("right", right, cfg.right_hand_topic, "R_ban"),
-                ("left", left, cfg.left_hand_topic, "L_ban"),
+            for side, value, topic in (
+                ("right", right, cfg.robot_profile.right_hand),
+                ("left", left, cfg.robot_profile.left_hand),
             ):
-                names, positions = client.hand_command(side, value)
+                names, positions = hand_command(side, value)
                 messages = node.publishers[topic].messages
                 assert len(messages) == tick
                 hand = messages[-1]
-                assert hand.name == list(names) + ([label] if dagger else [])
-                expected = positions.tolist()
-                if dagger:
-                    expected.append(float(value >= 0.5))
+                assert hand.name == [*names, "gripper_bin"]
+                expected = [*positions, float(value >= 0.5)]
                 np.testing.assert_array_equal(hand.position, expected)
                 assert hand.header.stamp == node.get_clock().now().to_msg()
         assert node._diagnostic_counts["right_hand_close_ticks"] == 1
@@ -1135,7 +1072,6 @@ def test_queued_feedback_cannot_authorize_legacy_output(
     node._reset_complete = reset_complete
     if reset_complete:
         node._native_actions = np.zeros((1, 16))
-        node._received_action_chunk = True
     node._control_tick()
     assert "joint feedback source stamp is stale" in node.fault
     assert all(not pub.messages for pub in node.publishers.values())
@@ -1151,14 +1087,13 @@ def test_queued_feedback_cannot_reseed_limiter(config, ros):
     node._inference_tick()
     assert "joint feedback source stamp is stale" in node.fault
     assert node.limiter.previous_command is None
-    assert not node._received_action_chunk
     assert node._native_actions is None
 
 
 def test_trimmed_jump_reports_joint_and_raw_prediction(config, ros):
     node = ros.create(config(enable_control=True, first_point_jump_rad=0.3))
     feedback(node, ros)
-    q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+    q = np.asarray(DEFAULT_JOINT_POSITIONS)
     actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
     actions[7:, 12] += 0.324  # Fifth left arm joint, after right gripper.
     node._reset_complete = True
@@ -1199,7 +1134,7 @@ class TestDaggerBoundary:
         clock = time.monotonic() + 0.001
         monkeypatch.setattr(client.time, "monotonic", lambda: clock)
         node.now_ns += 1
-        joints = np.array(client.DEFAULT_JOINT_POSITIONS)
+        joints = np.array(DEFAULT_JOINT_POSITIONS)
         joints[3] = -0.717218
         msg = ros.Message()
         msg.name, msg.position = list(CONTROL_JOINT_NAMES), joints.tolist()
@@ -1234,7 +1169,9 @@ class TestDaggerBoundary:
         if accepted:
             # Seven elapsed intervals shorten the tail. Point zero is first.
             np.testing.assert_array_equal(node._native_actions, actions[:5])
-            output = node.publishers[node.config.joint_command_topic].messages
+            output = node.publishers[
+                node.config.robot_profile.joint_command
+            ].messages
             step = (
                 node.config.max_arm_acceleration_rad_s2
                 / node.config.control_hz**2
@@ -1258,7 +1195,7 @@ class TestDaggerBoundary:
         send_state(node, ros, "HOLD")
         node.now_ns += 1
         send_state(node, ros, "AUTO", 2)
-        joints = np.array(client.DEFAULT_JOINT_POSITIONS)
+        joints = np.array(DEFAULT_JOINT_POSITIONS)
         joints[3] = -0.717218
         msg = ros.Message()
         msg.header.stamp = node.get_clock().now().to_msg()
@@ -1269,7 +1206,6 @@ class TestDaggerBoundary:
         rejected[:7, 3] -= 0.440730
         rejected[7:, 3] = -1.337241
         # A replan may fail even after earlier chunks in this grant executed.
-        node._received_action_chunk = True
         node._native_actions = safe.copy()
         node._latency_ewma = 0.245
         node._future_window = node._control_window
@@ -1318,7 +1254,9 @@ class TestDaggerBoundary:
         node._inference_tick()
         node._control_tick()
         assert node.fault is None and node._jump_rejections == 0
-        assert node.publishers[node.config.joint_command_topic].messages
+        assert node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
 
     def test_repeated_jumps_wait_for_a_new_hc_grant(self, config, ros):
         node = ros.create(
@@ -1328,10 +1266,10 @@ class TestDaggerBoundary:
         )
         send_state(node, ros)
         feedback(node, ros)
-        q = np.array(client.DEFAULT_JOINT_POSITIONS)
+        q = np.array(DEFAULT_JOINT_POSITIONS)
         safe = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
         rejected = safe.copy()
-        rejected[:, 3] += 1
+        rejected[:, 3] += 2.5
         for _ in range(3):
             node._future_window = node._control_window
             node._future_observed_s = time.monotonic()
@@ -1358,12 +1296,14 @@ class TestDaggerBoundary:
         node._inference_tick()
         node._control_tick()
         assert node.fault is None and node._jump_rejections == 0
-        assert node.publishers[node.config.joint_command_topic].messages
+        assert node.publishers[
+            node.config.robot_profile.joint_command
+        ].messages
 
     @pytest.mark.parametrize(
         "dagger_enabled,target,reason",
         [
-            (False, 1.0, "first action jumps"),
+            (False, 2.5, "first action jumps"),
             (True, np.nan, "must be finite"),
         ],
     )
@@ -1377,7 +1317,7 @@ class TestDaggerBoundary:
         )
         send_state(node, ros, dagger_enabled=dagger_enabled)
         feedback(node, ros)
-        q = np.array(client.DEFAULT_JOINT_POSITIONS)
+        q = np.array(DEFAULT_JOINT_POSITIONS)
         chunk = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
         chunk[:, 3] += target
         node._future_window = node._control_window
@@ -1386,7 +1326,7 @@ class TestDaggerBoundary:
         node._future.set_result((chunk, 0.01))
         node._inference_tick()
         assert reason in node.fault
-        assert not node._received_action_chunk
+        assert node._native_actions is None
         assert all(not pub.messages for pub in node.publishers.values())
 
     def test_pause_clears_both_blocks_and_no_fault_or_reset(self, config, ros):
@@ -1397,12 +1337,10 @@ class TestDaggerBoundary:
         )
         send_state(node, ros)
         node._native_actions = np.ones((4, 16))
-        node._received_action_chunk = True
         node.now_ns += 1
         send_state(node, ros, "HOLD", 2)
         node._control_tick()
         assert node._native_actions is None
-        assert not node._received_action_chunk
         assert node._reset_complete and node.fault is None
         assert all(not pub.messages for pub in node.publishers.values())
 
@@ -1423,43 +1361,58 @@ class TestDaggerBoundary:
         assert node._native_actions is None
         assert node.fault is None
 
-    @pytest.mark.parametrize("outcome", ["result", "error", "cancelled"])
-    def test_takeover_stops_inference_and_resume_starts_fresh(
+    @pytest.mark.parametrize("outcome", ["result", "error", "inflight"])
+    def test_takeover_runs_suppressed_preview_and_resume_starts_fresh(
         self, config, ros, monkeypatch, outcome
     ):
         node = ros.create(config(enable_dagger=True, control_token="x" * 16))
         send_state(node, ros)
         old_future = Future()
-        if outcome != "cancelled":
-            old_future.set_running_or_notify_cancel()
+        old_future.set_running_or_notify_cancel()
         node._future = old_future
         node._future_window = node._control_window
         node._native_actions = np.ones((64, 16))
-        node._received_action_chunk = True
         node._latency_ewma = 1.0
         node.now_ns += 1
         send_state(node, ros, "HOLD", 2)
         assert node._future is old_future
         assert node._native_actions is None
         assert node._latency_ewma is None
-        assert not node._received_action_chunk
+
+        preview_snapshot = tuple(
+            TimedValue(node.now_ns, b"preview", time.monotonic())
+            for _ in range(3)
+        ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations,
-            "synchronized",
-            lambda: pytest.fail("observation accessed during takeover"),
+            node.observations, "synchronized", lambda: preview_snapshot
+        )
+        preview_built = []
+        preview_forms = []
+        monkeypatch.setattr(
+            client,
+            "_build_request",
+            lambda *args: preview_built.append(args) or ({}, {}),
+        )
+        monkeypatch.setattr(
+            node,
+            "_request_inference",
+            lambda files, form: preview_forms.append(form) or (None, 0.01),
         )
         node._inference_tick()
-        assert node._inference_wait == "authority_or_relay_closed"
+        node._discard_future.result(timeout=1)
+        assert preview_built[0][-2:] == (None, 0)
+        assert preview_forms[0]["control_window"] == node._control_window
+        assert node._native_actions is None
+
         node.now_ns += 1
         send_state(node, ros, "AUTO", 3)
-        if outcome != "cancelled":
+        if outcome == "inflight":
             node._inference_tick()
             assert node._inference_wait == "inference_inflight"
-        else:
-            assert old_future.cancelled()
-        if outcome == "error":
+            old_future.set_result((np.ones((64, 16)), 0.01))
+        elif outcome == "error":
             old_future.set_exception(RuntimeError("obsolete failure"))
-        elif outcome == "result":
+        else:
             old_future.set_result((np.ones((64, 16)), 0.01))
         node._gate.resume_started -= 0.001
         snapshot = tuple(
@@ -1526,7 +1479,6 @@ class TestDaggerBoundary:
         send_state(node, ros)
         old = node._control_window
         node._native_actions = np.zeros((64, 16))
-        node._received_action_chunk = True
         node._future_window = old
         node._future = Future()
         node._future.set_exception(client.requests.ConnectionError("offline"))
@@ -1534,7 +1486,7 @@ class TestDaggerBoundary:
         assert node.fault is None
         assert node._control_window != old
         assert node._native_actions is None
-        assert node._reset_complete and not node._received_action_chunk
+        assert node._reset_complete
         node.now_ns += 1
         send_state(node, ros, "AUTO", 2)
         assert node._gate.snapshot()["allowed"]
@@ -1597,10 +1549,9 @@ class TestDaggerBoundary:
         )
         send_state(node, ros)
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node.limiter.reset(q[:14])
         node._native_actions = np.r_[q[:7], 0, q[7:14], 0][None, :]
-        node._received_action_chunk = True
 
         def revoke_while_preparing(*args, **kwargs):
             node._gate.invalidate("pause")
@@ -1614,66 +1565,100 @@ class TestDaggerBoundary:
         assert node._native_actions is None
         assert all(not pub.messages for pub in node.publishers.values())
 
-    def test_legacy_hands_publish_and_feed_inference_without_feedback(
-        self, config, ros, monkeypatch
+    @pytest.mark.parametrize("dagger", [False, True])
+    def test_hands_publish_and_feed_inference_without_feedback(
+        self, config, ros, monkeypatch, dagger
     ):
+        cv2 = pytest.importorskip("cv2")
         cfg = config(
-            enable_dagger=True, control_token="x" * 16, enable_control=True
+            enable_dagger=dagger,
+            control_token="x" * 16 if dagger else "",
+            enable_control=True,
         )
         node = ros.create(cfg)
-        assert cfg.hand_state_topic not in node.subscriptions
-        send_state(node, ros)
+        assert "/observation/hands/joint_states" not in node.subscriptions
+        if dagger:
+            send_state(node, ros)
         node.now_ns += 1
         feedback(node, ros)
-        q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+        node._reset_complete = True
+        q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node.limiter.reset(q[:14])
         node._native_actions = np.r_[q[:7], 0.4, q[7:14], 0.6][None, :]
-        node._received_action_chunk = True
         window = node._control_window
         node._control_tick()
         assert all(len(pub.messages) == 1 for pub in node.publishers.values())
-        assert node._gate.allows(window)
+        if dagger:
+            assert node._gate.allows(window)
+            node._gate.resume_started -= 0.001
         assert node.fault is None
-        node._gate.resume_started -= 0.001
+
+        color_ok, color = cv2.imencode(".jpg", np.zeros((4, 6, 3), np.uint8))
+        depth_ok, depth = cv2.imencode(
+            ".png", np.full((4, 6), 1500, np.uint16)
+        )
+        assert color_ok and depth_ok
+        now = time.monotonic()
+        stamp_ns = node.now_ns
         snapshot = tuple(
-            TimedValue(node.now_ns, b"image", time.monotonic())
-            for _ in range(3)
+            TimedValue(stamp_ns, value, now)
+            for value in (color.tobytes(), depth.tobytes(), q)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
             node.observations, "synchronized", lambda: snapshot
         )
-        built = []
-        monkeypatch.setattr(
-            client,
-            "_build_request",
-            lambda *args: built.append(args) or ({}, {}),
-        )
-        monkeypatch.setattr(
-            node, "_request_inference", lambda *args: (None, 0.01)
-        )
+        actions = np.tile(np.r_[q[:7], 0.8, q[7:14], 0.2], (64, 1))
+
+        def infer(url, *, files, data, timeout, headers):
+            endpoint = "/hc_tj_async/v2" if dagger else "/hc_tj_async/v1"
+            assert url.endswith(endpoint)
+            state = np.load(
+                BytesIO(files["current_state"][1]), allow_pickle=False
+            )
+            np.testing.assert_allclose(state[[7, 15]], [0.4, 0.6])
+            payload = dict(
+                actions=actions.tolist(),
+                joint_names=list(client.HC_TJ_JOINT_NAMES),
+                action_hz=30,
+                action_horizon=64,
+                inference_ms=1.0,
+            )
+            if dagger:
+                assert headers["Authorization"] == f"Bearer {'x' * 16}"
+                assert data["control_window"] == window
+                payload.update(
+                    status="ok",
+                    actions_allowed=True,
+                    control_window=data["control_window"],
+                    control_server=data["control_server"],
+                )
+            return SimpleNamespace(ok=True, json=lambda: payload)
+
+        monkeypatch.setattr(client.requests, "post", infer)
         node._inference_tick()
         node._future.result(timeout=1)
-        assert built[0][2:4] == (0.4, 0.6)
-        assert node._gate.allows(window)
+        node._inference_tick()
         assert node.fault is None
+        node._control_tick()
+        for topic, label in (
+            (cfg.robot_profile.right_hand, 1.0),
+            (cfg.robot_profile.left_hand, 0.0),
+        ):
+            hand = node.publishers[topic].messages[-1]
+            assert hand.name[-1] == "gripper_bin"
+            assert hand.position[-1] == label
 
-    def test_motion_hand_loss_still_revokes_window(self, config, ros):
+    def test_ownership_topic_override_binds_subscription(self, config, ros):
+        ownership_topic = "/custom_test/ownership"
         node = ros.create(
             config(
                 enable_dagger=True,
                 control_token="x" * 16,
-                robot_interface="hc_motion",
-                motion_identity_mapping=True,
+                ownership_topic=ownership_topic,
             )
         )
-        assert node.config.hand_state_topic in node.subscriptions
-        send_state(node, ros)
-        old = node._control_window
-        node._native_actions = np.zeros((64, 16))
-        node._received_action_chunk = True
-        assert not node._hands_ready()
-        assert node._control_window != old
-        assert node._native_actions is None
+        assert ownership_topic in node.subscriptions
+        assert "/status/control/ownership" not in node.subscriptions
 
 
 class TestCommandLine:
@@ -1685,25 +1670,30 @@ class TestCommandLine:
                 "enable_control": True,
                 "enable_dagger": True,
                 "control_token": "x" * 16,
-                "robot_interface": "hc_motion",
-                "motion_identity_mapping": True,
+                "ownership_topic": "/custom/control/ownership",
                 "allow_competing_publishers": True,
                 "inference_hz": 6.0,
                 "control_hz": 50.0,
                 "request_timeout_s": 10.0,
                 "camera_timeout_s": 2.0,
                 "state_timeout_s": 0.5,
+                "max_arm_velocity_rad_s": 2.5,
                 "max_arm_acceleration_rad_s2": 0.5,
                 "first_point_jump_rad": 0.4,
-                "color_topic": "/custom/color",
-                "ownership_topic": "/custom/owner",
             },
         ],
     )
     def test_cli_matches_config(self, config, monkeypatch, overrides):
         expected = config(**overrides)
-        monkeypatch.delenv("HC_TJ_GATEWAY_TOKEN", raising=False)
-        monkeypatch.delenv("HC_TJ_FIRST_POINT_JUMP_RAD", raising=False)
+        for env_key in (
+            "HC_TJ_CONTROL_TOKEN",
+            "HC_TJ_GATEWAY_TOKEN",
+            "HC_TJ_INFERENCE_HZ",
+            "HC_TJ_CONTROL_HZ",
+            "HC_TJ_STATE_TIMEOUT_S",
+            "HC_TJ_FIRST_POINT_JUMP_RAD",
+        ):
+            monkeypatch.delenv(env_key, raising=False)
         argv = [
             "client",
             "--server-url",
@@ -1728,9 +1718,15 @@ class TestCommandLine:
         expected = config(
             enable_dagger=True,
             control_token="e" * 16,
+            inference_hz=12.0,
+            state_timeout_s=0.45,
             first_point_jump_rad=0.6,
+            max_arm_acceleration_rad_s2=1.0,
         )
-        monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", expected.control_token)
+        monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", "g" * 16)
+        monkeypatch.setenv("HC_TJ_CONTROL_TOKEN", expected.control_token)
+        monkeypatch.setenv("HC_TJ_INFERENCE_HZ", "12.0")
+        monkeypatch.setenv("HC_TJ_STATE_TIMEOUT_S", "0.45")
         monkeypatch.setenv("HC_TJ_FIRST_POINT_JUMP_RAD", "0.6")
         argv = [
             "client",
@@ -1747,10 +1743,22 @@ class TestCommandLine:
         monkeypatch.setattr(sys, "argv", argv)
         assert client._parse_args() == expected
         argv.extend(
-            ["--control-token", "c" * 16, "--first-point-jump-rad", "0.8"]
+            [
+                "--control-token",
+                "c" * 16,
+                "--inference-hz",
+                "10.0",
+                "--state-timeout-s",
+                "0.8",
+                "--first-point-jump-rad",
+                "0.8",
+            ]
         )
         assert client._parse_args() == config(
             enable_dagger=True,
             control_token="c" * 16,
+            inference_hz=10.0,
+            state_timeout_s=0.8,
             first_point_jump_rad=0.8,
+            max_arm_acceleration_rad_s2=1.0,
         )
