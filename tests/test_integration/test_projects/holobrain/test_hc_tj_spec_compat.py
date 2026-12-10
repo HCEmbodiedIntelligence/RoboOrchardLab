@@ -44,6 +44,7 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     project_joint_positions,
 )
 from projects.holobrain.scripts.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS,
     ROBOT_PROFILES,
     X1,
     X1_REAL,
@@ -567,20 +568,25 @@ def test_client_config_defaults_and_cli_options(
         "1000",
     ]
     monkeypatch.setattr(sys, "argv", args)
-    monkeypatch.setattr(client, "_REPOSITORY_ROOT", urdf_file.parent)
     profile = replace(X1_REAL, urdf=urdf_file)
     monkeypatch.setitem(client.LIVE_ROBOT_PROFILES, X1_REAL.name, profile)
     default_config = client._parse_args()
     assert default_config.robot_profile is profile
     assert default_config.urdf_path == urdf_file
-    installed_urdf = (
-        urdf_file.parent / "projects/holobrain/assets/hc_tj_robot.urdf"
+    override_urdf = urdf_file.parent / "override_robot.urdf"
+    override_urdf.write_text(urdf_file.read_text())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            *args,
+            "--robot-type",
+            X1_REAL.name,
+            "--urdf-path",
+            str(override_urdf),
+        ],
     )
-    installed_urdf.parent.mkdir(parents=True)
-    installed_urdf.write_text(urdf_file.read_text())
-    assert client._parse_args().urdf_path == installed_urdf
-    args.extend(("--robot-type", X1_REAL.name, "--urdf-path", str(urdf_file)))
-    assert client._parse_args().urdf_path == urdf_file
+    assert client._parse_args().urdf_path == override_urdf
 
     for flag, value in (
         ("--hand-command-mode", "gripper"),
@@ -645,8 +651,8 @@ def test_client_node_binds_profile_and_publishes_finger_targets(
     assert node.subscriptions[camera.calibration][0] is calibration_type
     assert node.subscriptions[camera.extrinsics][0] is extrinsics_type
 
-    node._reset_complete = node._received_action_chunk = True
-    q = np.asarray(client.DEFAULT_JOINT_POSITIONS)
+    node._reset_complete = True
+    q = np.asarray(DEFAULT_X1_JOINT_POSITIONS)
     node.limiter.reset(q[:14])
     node.now_ns += 10_000_000
     feedback_msg = fake_ros.Message()
@@ -815,7 +821,6 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
     )
     node._relay.ready = lambda window: True
     node._sync_control()
-    node._received_action_chunk = True
     node.limiter.reset(projected[:14])
     node._native_actions = np.r_[projected[:7], 0.8, projected[7:14], 0.2][
         None, :

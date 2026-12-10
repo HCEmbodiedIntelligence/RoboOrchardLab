@@ -127,6 +127,17 @@ class RobotControlGateTest(unittest.TestCase):
         self.gate.update_ownership(data, data["published_stamp_ns"])
         self.assertFalse(self.gate.snapshot()["allowed"])
 
+    def test_state_inspects_without_advancing_snapshot_revision(self):
+        self.gate.update_ownership(ownership(), 1_000_000_000)
+        first = self.gate.snapshot()
+        self.assertEqual(first["revision"], 1)
+        for _ in range(5):
+            inspected = self.gate.state()
+            self.assertTrue(inspected["allowed"])
+            self.assertNotIn("revision", inspected)
+        second = self.gate.snapshot()
+        self.assertEqual(second["revision"], 2)
+
 
 class ServiceControlGateTest(unittest.TestCase):
     def setUp(self):

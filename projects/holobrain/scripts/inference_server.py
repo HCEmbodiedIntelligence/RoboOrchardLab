@@ -92,7 +92,7 @@ class Config(SettingConfig):
     require_control: bool = False
     """Fence actions with ownership; use authenticated v2 inference only."""
     control_token: str = ""
-    """Control bearer token; defaults to HC_TJ_GATEWAY_TOKEN environment."""
+    """Control bearer token; defaults to HC_TJ_CONTROL_TOKEN environment."""
 
 
 parser = argparse.ArgumentParser(description=Config.__doc__)
@@ -105,8 +105,10 @@ except SystemExit as e:
     exit(0)
 
 _require_control = getattr(args, "require_control", False)
-_control_token = getattr(args, "control_token", "") or os.environ.get(
-    "HC_TJ_GATEWAY_TOKEN", ""
+_control_token = (
+    getattr(args, "control_token", "")
+    or os.environ.get("HC_TJ_CONTROL_TOKEN")
+    or os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
 )
 if _require_control and len(_control_token) < 16:
     raise ValueError("controlled inference requires a token of 16+ characters")

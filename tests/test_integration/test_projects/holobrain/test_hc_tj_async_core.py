@@ -21,11 +21,9 @@ import numpy as np
 import pytest
 
 from projects.holobrain.scripts.hc_tj_async_client import (
-    DEFAULT_JOINT_POSITIONS,
     HcTjAsyncClientConfig,
     ObservationBuffer,
     _other_publisher_names,
-    _state_is_stale,
 )
 from projects.holobrain.scripts.hc_tj_async_core import (
     ACTION_HZ,
@@ -51,7 +49,10 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     validate_inference_request,
     validate_inference_response,
 )
-from projects.holobrain.scripts.hc_tj_mcap_profiles import X1_REAL
+from projects.holobrain.scripts.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS,
+    X1_REAL,
+)
 
 URDF_PATH = X1_REAL.urdf
 
@@ -317,7 +318,7 @@ class TestTrajectoryAndSafety:
         )
 
     def test_default_posture_matches_the_17_axis_control_order(self):
-        assert len(DEFAULT_JOINT_POSITIONS) == len(CONTROL_JOINT_NAMES)
+        assert len(DEFAULT_X1_JOINT_POSITIONS) == len(CONTROL_JOINT_NAMES)
         assert CONTROL_JOINT_NAMES == (
             "Joint1_R",
             "Joint2_R",
@@ -337,7 +338,7 @@ class TestTrajectoryAndSafety:
             "leg_2",
             "zhi",
         )
-        assert DEFAULT_JOINT_POSITIONS == pytest.approx(
+        assert DEFAULT_X1_JOINT_POSITIONS == pytest.approx(
             (
                 -1.130321733036805,
                 -0.7488408179558761,
@@ -505,10 +506,9 @@ class TestObservationAndConfiguration:
         assert config.robot_profile.left_hand == (
             "/hc_teleop/joint_cmd_finger_left"
         )
-
-    def test_state_timeout_boundary(self):
-        assert not _state_is_stale(10.25, 10.0, 0.25)
-        assert _state_is_stale(10.250001, 10.0, 0.25)
+        assert config.inference_hz == 15.0
+        assert config.state_timeout_s == 0.6
+        assert config.first_point_jump_rad == 2.0
 
     def test_competing_publisher_filter_excludes_only_self(self):
         infos = [

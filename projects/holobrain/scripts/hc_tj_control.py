@@ -205,20 +205,28 @@ class RobotControlGate:
             self._expire()
             return self._allowed and window_id == self._window
 
-    def snapshot(self) -> dict[str, Any]:
-        """Produce one ordered relay heartbeat, expiring stale authority."""
+    def state(self) -> dict[str, Any]:
+        """Inspect current authority state without advancing relay revision."""
         with self.lock:
             self._expire()
-            self._revision += 1
             return {
-                "sender_instance": self.sender_instance,
-                "revision": self._revision,
                 "window_id": self._window,
                 "allowed": self._allowed,
                 "reason": self._reason,
                 "ownership": dict(self._ownership),
                 "timing": dict(self._timing),
                 "timing_rejections": self._timing_rejections,
+            }
+
+    def snapshot(self) -> dict[str, Any]:
+        """Produce one ordered relay heartbeat, expiring stale authority."""
+        with self.lock:
+            current = self.state()
+            self._revision += 1
+            return {
+                "sender_instance": self.sender_instance,
+                "revision": self._revision,
+                **current,
             }
 
 

@@ -54,7 +54,6 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
-    DEFAULT_JOINT_POSITIONS,
     HcTjAsyncClientConfig,
     _post_inference,
     _ros_node_class,
@@ -68,6 +67,9 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     RIGHT_HAND_CLOSED,
     RIGHT_HAND_JOINT_NAMES,
     RIGHT_HAND_OPEN,
+)
+from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
+    DEFAULT_X1_JOINT_POSITIONS,
 )
 from projects.holobrain.scripts.replay_hc_tj_async import (  # noqa: E402
     _extrinsics_json,
@@ -416,7 +418,9 @@ def run_simulation(
         )
     sample = dataset[sample_index]
     state = SimulationState(
-        joint_positions=np.asarray(DEFAULT_JOINT_POSITIONS, dtype=np.float64)
+        joint_positions=np.asarray(
+            DEFAULT_X1_JOINT_POSITIONS, dtype=np.float64
+        )
     )
     preview = _rgb_depth_preview(sample)
     preview_lock = threading.Lock()
@@ -545,8 +549,8 @@ def run_simulation(
                     super()._inference_tick()
                     return
                 with self._lock:
-                    received_action_chunk = self._received_action_chunk
-                if not received_action_chunk:
+                    has_trajectory = self._native_actions is not None
+                if not has_trajectory:
                     super()._inference_tick()
                     return
                 summary = state.summary()

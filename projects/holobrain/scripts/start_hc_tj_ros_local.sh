@@ -98,25 +98,34 @@ if [[ -n "${HC_TJ_URDF_PATH:-}" ]]; then
 fi
 mkdir -p -- "${RUNTIME_DIR}"
 
-PREPARE_ARGS=(prepare --output "${RUNTIME_DDS_PROFILE}" --shell)
+NET_COMMON_ARGS=()
 if [[ -n "${CLI_ROBOT_IP}" ]]; then
-  PREPARE_ARGS+=(--robot-ip "${CLI_ROBOT_IP}")
+  NET_COMMON_ARGS+=(--robot-ip "${CLI_ROBOT_IP}")
 fi
-if [[ "${HC_TJ_ALLOW_WIFI:-0}" == "1" ]]; then
-  PREPARE_ARGS+=(--allow-wifi)
-fi
-if [[ "${HC_TJ_SKIP_TIMESYNCD_CHECK:-0}" != "1" ]]; then
-  PREPARE_ARGS+=(--check-timesyncd)
-fi
-RESOLVED_NET="$("${PYTHON}" "${NETWORK_HELPER}" "${PREPARE_ARGS[@]}")"
-eval "${RESOLVED_NET}"
-export HC_TJ_ROBOT_IP HC_TJ_LOCAL_IP HC_TJ_WIRED_IFACE
-
 if [[ -n "${USER_DDS_PROFILE}" ]]; then
+  RESOLVE_ARGS=(resolve --shell "${NET_COMMON_ARGS[@]}")
+  if [[ "${HC_TJ_ALLOW_WIFI:-0}" == "1" ]]; then
+    RESOLVE_ARGS+=(--allow-wifi)
+  fi
+  RESOLVED_NET="$("${PYTHON}" "${NETWORK_HELPER}" "${RESOLVE_ARGS[@]}")"
+  eval "${RESOLVED_NET}"
+  if [[ "${HC_TJ_SKIP_TIMESYNCD_CHECK:-0}" != "1" ]]; then
+    "${PYTHON}" "${NETWORK_HELPER}" check-timesyncd "${NET_COMMON_ARGS[@]}" >/dev/null
+  fi
   export FASTRTPS_DEFAULT_PROFILES_FILE="${USER_DDS_PROFILE}"
 else
+  PREPARE_ARGS=(prepare --output "${RUNTIME_DDS_PROFILE}" --shell "${NET_COMMON_ARGS[@]}")
+  if [[ "${HC_TJ_ALLOW_WIFI:-0}" == "1" ]]; then
+    PREPARE_ARGS+=(--allow-wifi)
+  fi
+  if [[ "${HC_TJ_SKIP_TIMESYNCD_CHECK:-0}" != "1" ]]; then
+    PREPARE_ARGS+=(--check-timesyncd)
+  fi
+  RESOLVED_NET="$("${PYTHON}" "${NETWORK_HELPER}" "${PREPARE_ARGS[@]}")"
+  eval "${RESOLVED_NET}"
   export FASTRTPS_DEFAULT_PROFILES_FILE="${RUNTIME_DDS_PROFILE}"
 fi
+export HC_TJ_ROBOT_IP HC_TJ_LOCAL_IP HC_TJ_WIRED_IFACE
 [[ -f "${FASTRTPS_DEFAULT_PROFILES_FILE}" ]] || {
   echo "[local-launcher] 找不到 DDS 配置: ${FASTRTPS_DEFAULT_PROFILES_FILE}" >&2
   exit 2
@@ -178,17 +187,14 @@ echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步（
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
-# 手部命令格式、观测和控制话题由所选机器人 profile 决定。
+# 手部命令格式、观测和控制话题由所选机器人 profile 决定；
+# 频率、跳变阈值与反馈超时默认继承客户端配置，支持同名 HC_TJ_* 环境变量覆盖。
+export HC_TJ_CONTROL_TOKEN
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_async_client.py" \
   --robot-type "${ROBOT_TYPE}" \
   --server-url "http://127.0.0.1:${INFERENCE_PORT}/holobrain/hc_tj_async/v2" \
   --instruction "${INSTRUCTION}" \
   "${URDF_ARGS[@]}" \
   --depth-units-per-meter "${HC_TJ_DEPTH_UNITS_PER_METER:-1000}" \
-  --control-token "${HC_TJ_CONTROL_TOKEN}" \
-  --inference-hz "${HC_TJ_INFERENCE_HZ:-15.0}" \
-  --control-hz "${HC_TJ_CONTROL_HZ:-100.0}" \
-  --first-point-jump-rad "${HC_TJ_FIRST_POINT_JUMP_RAD:-2.0}" \
-  --state-timeout-s "${HC_TJ_STATE_TIMEOUT_S:-0.6}" \
   --enable-dagger \
   --enable-control 2>&1 | tee "${CLIENT_LOG}"

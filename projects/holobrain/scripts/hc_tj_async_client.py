@@ -30,7 +30,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 import numpy as np
 import requests
@@ -55,7 +55,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     parse_camera_calibration,
     parse_camera_info_msg,
     parse_robot_camera_extrinsics,
-    parse_transform_stamped_extrinsics,
     project_joint_positions,
     sample_actions,
     trim_elapsed_actions,
@@ -68,7 +67,6 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
 )
 from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
     CAMERA_INFO,
-    DEFAULT_X1_JOINT_POSITIONS as DEFAULT_JOINT_POSITIONS,
     LIVE_ROBOT_PROFILES,
     TRANSFORM_STAMPED,
     X1_REAL,
@@ -76,7 +74,6 @@ from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
 )
 
 __all__ = [
-    "DEFAULT_JOINT_POSITIONS",
     "HcTjAsyncClientConfig",
     "ObservationBuffer",
     "main",
@@ -89,6 +86,15 @@ class _FeedbackTimingError(ValueError):
 
 _RESET_POSITION_TOLERANCE_RAD = 0.02
 _MAX_CONSECUTIVE_DAGGER_JUMPS = 3
+_COMPETING_PUBLISHER_CHECK_INTERVAL_S = 0.1
+_DEFAULT_INFERENCE_HZ = 15.0
+_DEFAULT_CONTROL_HZ = 100.0
+_DEFAULT_REQUEST_TIMEOUT_S = 30.0
+_DEFAULT_CAMERA_TIMEOUT_S = 1.0
+_DEFAULT_STATE_TIMEOUT_S = 0.6
+_DEFAULT_MAX_ARM_VELOCITY_RAD_S = 10.0
+_DEFAULT_MAX_ARM_ACCELERATION_RAD_S2 = 1.0
+_DEFAULT_FIRST_POINT_JUMP_RAD = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,15 +117,15 @@ class HcTjAsyncClientConfig:
     enable_dagger: bool = False
     control_token: str = ""
     allow_competing_publishers: bool = False
-    inference_hz: float = 2.0
-    control_hz: float = 100.0
-    request_timeout_s: float = 30.0
-    camera_timeout_s: float = 1.0
-    state_timeout_s: float = 0.25
-    max_arm_velocity_rad_s: float = 10.0
-    max_arm_acceleration_rad_s2: float = 1.0
+    inference_hz: float = _DEFAULT_INFERENCE_HZ
+    control_hz: float = _DEFAULT_CONTROL_HZ
+    request_timeout_s: float = _DEFAULT_REQUEST_TIMEOUT_S
+    camera_timeout_s: float = _DEFAULT_CAMERA_TIMEOUT_S
+    state_timeout_s: float = _DEFAULT_STATE_TIMEOUT_S
+    max_arm_velocity_rad_s: float = _DEFAULT_MAX_ARM_VELOCITY_RAD_S
+    max_arm_acceleration_rad_s2: float = _DEFAULT_MAX_ARM_ACCELERATION_RAD_S2
     """Command acceleration bound retained across chunks, in rad/s²."""
-    first_point_jump_rad: float = 0.30
+    first_point_jump_rad: float = _DEFAULT_FIRST_POINT_JUMP_RAD
     latency_ewma_alpha: float = 0.9
     robot_profile: RobotProfile = X1_REAL
     ownership_topic: str = ""
@@ -278,11 +284,12 @@ class ObservationBuffer:
     def _resolve_stamped_extrinsics(
         self, message: Any, waist: tuple[float, ...] | None
     ) -> np.ndarray:
-        if self._camera.stamped_pose is not None:
-            return np.linalg.inv(self._camera.stamped_pose(message, waist))
-        return parse_transform_stamped_extrinsics(
-            message, waist_positions=waist
-        )
+        if self._camera.stamped_pose is None:
+            raise ValueError(
+                f"profile {self._profile.name} does not configure "
+                "TransformStamped extrinsics"
+            )
+        return np.linalg.inv(self._camera.stamped_pose(message, waist))
 
     def set_extrinsics_transform(self, message: Any) -> None:
         """Validate and cache a TransformStamped extrinsics message."""
@@ -370,11 +377,6 @@ class ObservationBuffer:
             )
 
 
-class _InferenceRequestConfig(Protocol):
-    instruction: str
-    depth_units_per_meter: float
-
-
 def _timestamp_ns(message: Any) -> int:
     stamp = message.header.stamp
     timestamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
@@ -415,7 +417,7 @@ def _build_request(
     snapshot: tuple[
         TimedValue, TimedValue, TimedValue, np.ndarray, np.ndarray
     ],
-    config: _InferenceRequestConfig,
+    config: HcTjAsyncClientConfig,
     right_hand_observation: float,
     left_hand_observation: float,
     remaining_actions: np.ndarray | None,
@@ -500,23 +502,6 @@ def _post_inference(
     return actions, elapsed
 
 
-def _state_is_stale(
-    now_monotonic_s: float,
-    received_monotonic_s: float,
-    timeout_s: float,
-) -> bool:
-    """Check freshness using only the receiving host's monotonic clock."""
-    if timeout_s <= 0:
-        raise ValueError("timeout_s must be positive")
-    if not math.isfinite(now_monotonic_s) or not math.isfinite(
-        received_monotonic_s
-    ):
-        raise ValueError("monotonic timestamps must be finite")
-    if now_monotonic_s < received_monotonic_s:
-        raise ValueError("monotonic clock moved backwards")
-    return now_monotonic_s - received_monotonic_s > timeout_s
-
-
 def _other_publisher_names(
     publisher_infos: list[Any], own_name: str, own_namespace: str
 ) -> list[str]:
@@ -581,7 +566,8 @@ def _ros_node_class():
             )
             self._default_joint_positions = (
                 np.asarray(profile.default_joint_positions, dtype=np.float64)
-                if profile.default_joint_positions is not None
+                if not config.enable_dagger
+                and profile.default_joint_positions is not None
                 else None
             )
             if self._default_joint_positions is not None and (
@@ -601,7 +587,7 @@ def _ros_node_class():
             self._future_started = 0.0
             self._future_observed_s = -math.inf
             self._gate = RobotControlGate()
-            self._control_window = self._gate.snapshot()["window_id"]
+            self._control_window = self._gate.state()["window_id"]
             self._resume_stamp_ns = 0
             self._replan_cutoff_s = -math.inf
             self._auto_grant: tuple[str, str, int] | None = None
@@ -612,7 +598,6 @@ def _ros_node_class():
             self._latency_ewma: float | None = None
             self._native_actions: np.ndarray | None = None
             self._native_started = 0.0
-            self._received_action_chunk = False
             self._right_hand_observation = 0.0
             self._left_hand_observation = 0.0
             self._fault: str | None = None
@@ -630,6 +615,7 @@ def _ros_node_class():
             self._authority_events = deque(maxlen=16)
             self._diagnostic_time = time.monotonic()
             self._last_publish_time = None
+            self._last_publisher_check = -math.inf
             self._publish_gap_max_ms = 0.0
             self._tracking_error_max_rad = 0.0
             self._request_elapsed_ms = 0.0
@@ -785,7 +771,7 @@ def _ros_node_class():
                 velocity_clipped=self.limiter.velocity_clipped,
             )
             delta = counts - self._diagnostic_previous
-            state = self._gate.snapshot() if self.config.enable_dagger else {}
+            state = self._gate.state() if self.config.enable_dagger else {}
             if self._authority_events:
                 self.get_logger().info(
                     "[motion-authority] "
@@ -869,20 +855,19 @@ def _ros_node_class():
                 return self._fault
 
         def _latch_fault(self, reason: str) -> None:
-            if self.config.enable_dagger:
-                self._gate.invalidate("client_fault")
-                self._sync_control()
-            with self._lock:
-                first_fault = self._fault is None
-                if first_fault:
+            with self._gate.lock:
+                with self._lock:
+                    if self._fault is not None:
+                        self._diagnostic_counts["repeated_faults"] += 1
+                        return
                     self._fault = reason
                     self._native_actions = None
-            if first_fault:
-                self.get_logger().error(
-                    f"Latched fault; restart required: {reason}"
-                )
-            else:
-                self._diagnostic_counts["repeated_faults"] += 1
+                if self.config.enable_dagger:
+                    self._gate.invalidate("client_fault")
+                    self._sync_control()
+            self.get_logger().error(
+                f"Latched fault; restart required: {reason}"
+            )
 
         def _on_color(self, message: Any) -> None:
             self._diagnostic_counts["color"] += 1
@@ -924,7 +909,8 @@ def _ros_node_class():
                         data,
                         self.get_clock().now().nanoseconds,
                     )
-                    timing = self._gate.snapshot().get("timing", {})
+                    state = self._gate.state()
+                    timing = state["timing"]
                     if (
                         self.config.enable_control
                         and self.config.enable_dagger
@@ -940,9 +926,9 @@ def _ros_node_class():
                                 + json.dumps(timing)
                             )
                         )
+                        state = self._gate.state()
                     if self._feedback_pause is not None:
                         self._poll_feedback_recovery()
-                        state = self._gate.snapshot()
                         owner = state["ownership"]
                         stable = (
                             self._feedback_stable_since is not None
@@ -952,14 +938,8 @@ def _ros_node_class():
                         # Use only the snapshot actually accepted by the gate,
                         # never an out-of-order or stale incoming message.
                         fresh = (
-                            owner.get("sequence") == data.get("sequence")
-                            and -0.05
-                            <= (
-                                self.get_clock().now().nanoseconds
-                                - data["published_stamp_ns"]
-                            )
-                            * 1e-9
-                            <= self._gate.timeout_s
+                            timing.get("valid") is True
+                            and owner.get("sequence") == data.get("sequence")
                             and all(
                                 owner.get(k) == data.get(k)
                                 for k in (
@@ -995,7 +975,8 @@ def _ros_node_class():
                                 "Feedback recovered; manual-to-AUTO accepted; "
                                 "waiting for fresh observations and actions"
                             )
-                        self._gate.invalidate("feedback_recovery")
+                        if state["allowed"]:
+                            self._gate.invalidate("feedback_recovery")
             except (ValueError, TypeError, KeyError):
                 self._gate.invalidate("invalid ownership state")
             self._sync_control()
@@ -1004,14 +985,14 @@ def _ros_node_class():
             """Drop queued output and RTC history under the action lock."""
             self._native_actions = None
             self._native_started = 0.0
-            self._received_action_chunk = False
             self._last_publish_time = None
+            self._last_publisher_check = -math.inf
             self._latency_ewma = None
             self._resume_stamp_ns = self.get_clock().now().nanoseconds
 
         def _sync_control(self) -> dict[str, Any]:
             with self._gate.lock:
-                state = self._gate.snapshot()
+                state = self._gate.state()
                 if state["window_id"] == self._control_window:
                     return state
                 self._diagnostic_counts["authority_changes"] += 1
@@ -1039,7 +1020,7 @@ def _ros_node_class():
         ) -> None:
             with self._gate.lock:
                 if self.config.enable_dagger:
-                    state = self._gate.snapshot()
+                    state = self._gate.state()
                     if not self._gate.allows(window) or not self._relay.ready(
                         window
                     ):
@@ -1122,9 +1103,12 @@ def _ros_node_class():
             if steps == 0:
                 self._diagnostic_counts["chunk_fully_elapsed"] += 1
                 return actions[-1:], len(actions) - 1
-            return sample_actions(
-                actions, elapsed + np.arange(steps) / ACTION_HZ
-            ), len(actions) - steps
+            # Continuation keeps the full native chunk anchored at
+            # now - elapsed; only the instantaneous handoff point is needed
+            # for discontinuity validation.
+            return sample_actions(actions, np.asarray([elapsed])), (
+                len(actions) - steps
+            )
 
         def _check_feedback_freshness(self, sample: TimedValue) -> None:
             """Reject stalled delivery and queued old control feedback."""
@@ -1169,7 +1153,6 @@ def _ros_node_class():
                 self._feedback_manual_grant = None
                 self._gate.invalidate(reason)
                 self._sync_control()
-                self._clear_trajectory()
                 # Keep the worker bounded, but make even an already-completed
                 # pre-fault response unusable when it is eventually drained.
                 self._future_window = ""
@@ -1252,21 +1235,23 @@ def _ros_node_class():
                     # Invalidated results and errors cannot poison a new
                     # execution session.
                     if actions is not None and (
-                        state is None
+                        not self.config.enable_dagger
                         or (
                             self._gate.allows(future_window)
                             and self._relay.ready(future_window)
                         )
                     ):
+                        with self._lock:
+                            has_trajectory = self._native_actions is not None
                         starting = (
-                            state is not None
+                            self.config.enable_dagger
                             and state["ownership"]["dagger_enabled"]
-                            and not self._received_action_chunk
+                            and not has_trajectory
                         )
-                        remaining, response_index = self._execution_chunk(
+                        entry_chunk, response_index = self._execution_chunk(
                             actions, elapsed, starting
                         )
-                        if len(remaining) == 0:
+                        if len(entry_chunk) == 0:
                             self._diagnostic_counts[
                                 "expired_start_chunks"
                             ] += 1
@@ -1277,7 +1262,7 @@ def _ros_node_class():
                         feedback = feedback_sample.value[:14]
                         try:
                             validate_action_chunk(
-                                remaining,
+                                entry_chunk,
                                 feedback,
                                 first_point_jump_rad=(
                                     self.config.first_point_jump_rad
@@ -1296,7 +1281,7 @@ def _ros_node_class():
                                 f"request_ms={elapsed * 1000:.2f}"
                             ) from error
                         with self._gate.lock, self._lock:
-                            if state is not None and (
+                            if self.config.enable_dagger and (
                                 not self._gate.allows(future_window)
                                 or not self._relay.ready(future_window)
                             ):
@@ -1308,19 +1293,19 @@ def _ros_node_class():
                                 else alpha * elapsed
                                 + (1 - alpha) * self._latency_ewma
                             )
+                            had_trajectory = self._native_actions is not None
                             self._native_actions, self._native_started = (
-                                remaining.copy()
+                                entry_chunk.copy()
                                 if starting
                                 else actions.copy(),
                                 time.monotonic()
                                 if starting
                                 else now - elapsed,
                             )
-                            if not self._received_action_chunk:
+                            if not had_trajectory:
                                 self.limiter.reset(feedback)
                                 self._last_publish_time = None
                                 self._diagnostic_counts["limiter_resets"] += 1
-                            self._received_action_chunk = True
                             self._jump_rejections = 0
                             self._diagnostic_counts["chunks_accepted"] += 1
                 except _FeedbackTimingError as error:
@@ -1370,10 +1355,9 @@ def _ros_node_class():
                 ):
                     self._inference_wait = "fresh_observation_after_authority"
                     return
-            if _state_is_stale(
-                now,
-                snapshot[0].received_monotonic_s,
-                self.config.camera_timeout_s,
+            if (
+                now - snapshot[0].received_monotonic_s
+                > self.config.camera_timeout_s
             ):
                 self._inference_wait = "camera_stale"
                 if allowed and self.config.enable_dagger:
@@ -1402,7 +1386,7 @@ def _ros_node_class():
             if remaining is not None:
                 delay = min(delay, len(remaining))
             form = {}
-            if state is not None:
+            if self.config.enable_dagger:
                 form.update(
                     control_window=window,
                     control_server=self._relay.server_instance,
@@ -1462,13 +1446,6 @@ def _ros_node_class():
             """Execute HTTP in the worker; subclasses may observe responses."""
             return _post_inference(self.config, files, form)
 
-        def _other_publishers(self, topic: str) -> list[str]:
-            return _other_publisher_names(
-                self.get_publishers_info_by_topic(topic),
-                self.get_name(),
-                self.get_namespace(),
-            )
-
         def _control_tick(self) -> None:
             self._control_wait = "ready"
             # Permission invalidation and final arm/hand publication share this
@@ -1492,20 +1469,28 @@ def _ros_node_class():
                 self._control_wait = "disabled_or_fault"
                 return
             with self._lock:
-                if (
-                    self._reset_complete
-                    and self._native_actions is None
-                    and not self._received_action_chunk
-                ):
+                if self._reset_complete and self._native_actions is None:
                     self._control_wait = "awaiting_first_action"
                     return
             if not self.config.allow_competing_publishers:
-                for topic in self.config.robot_profile.command_topics:
-                    if publishers := self._other_publishers(topic):
-                        self._latch_fault(
-                            f"competing publishers on {topic}: {publishers}"
-                        )
-                        return
+                now_check = time.monotonic()
+                if (
+                    self._last_publish_time is None
+                    or now_check - self._last_publisher_check
+                    >= _COMPETING_PUBLISHER_CHECK_INTERVAL_S
+                ):
+                    self._last_publisher_check = now_check
+                    for topic in self.config.robot_profile.command_topics:
+                        if publishers := _other_publisher_names(
+                            self.get_publishers_info_by_topic(topic),
+                            self.get_name(),
+                            self.get_namespace(),
+                        ):
+                            self._latch_fault(
+                                f"competing publishers on {topic}: "
+                                f"{publishers}"
+                            )
+                            return
             try:
                 feedback_sample = self.observations.latest_joints()
             except ValueError:
@@ -1542,9 +1527,8 @@ def _ros_node_class():
                             self._reset_complete = True
                     else:
                         if self._native_actions is None:
-                            if not self._received_action_chunk:
-                                return
-                            raise ValueError("action trajectory is empty")
+                            self._control_wait = "awaiting_first_action"
+                            return
                         elapsed = max(0.0, now - self._native_started)
                         if elapsed >= len(self._native_actions) / ACTION_HZ:
                             self._diagnostic_counts["tail_hold_ticks"] += 1
@@ -1672,43 +1656,67 @@ def _parse_args() -> HcTjAsyncClientConfig:
         help="Override the robot profile's control-ownership topic for DAgger",
     )
     parser.add_argument(
-        "--control-token", default=os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
+        "--control-token",
+        default=(
+            os.environ.get("HC_TJ_CONTROL_TOKEN")
+            or os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
+        ),
     )
-    parser.add_argument("--control-hz", type=float, default=100.0)
+    parser.add_argument(
+        "--control-hz",
+        type=float,
+        default=float(
+            os.environ.get("HC_TJ_CONTROL_HZ", str(_DEFAULT_CONTROL_HZ))
+        ),
+    )
     parser.add_argument(
         "--max-arm-velocity-rad-s",
         type=float,
-        default=10.0,
+        default=_DEFAULT_MAX_ARM_VELOCITY_RAD_S,
         help="Command velocity limit before profile DAgger cap",
     )
     parser.add_argument(
         "--max-arm-acceleration-rad-s2",
         type=float,
-        default=1.0,
+        default=_DEFAULT_MAX_ARM_ACCELERATION_RAD_S2,
         help="Command acceleration limit retained across inference chunks",
     )
     parser.add_argument("--allow-competing-publishers", action="store_true")
-    parser.add_argument("--inference-hz", type=float, default=2.0)
-    parser.add_argument("--request-timeout-s", type=float, default=30.0)
-    parser.add_argument("--camera-timeout-s", type=float, default=1.0)
-    parser.add_argument("--state-timeout-s", type=float, default=0.25)
+    parser.add_argument(
+        "--inference-hz",
+        type=float,
+        default=float(
+            os.environ.get("HC_TJ_INFERENCE_HZ", str(_DEFAULT_INFERENCE_HZ))
+        ),
+    )
+    parser.add_argument(
+        "--request-timeout-s", type=float, default=_DEFAULT_REQUEST_TIMEOUT_S
+    )
+    parser.add_argument(
+        "--camera-timeout-s", type=float, default=_DEFAULT_CAMERA_TIMEOUT_S
+    )
+    parser.add_argument(
+        "--state-timeout-s",
+        type=float,
+        default=float(
+            os.environ.get(
+                "HC_TJ_STATE_TIMEOUT_S", str(_DEFAULT_STATE_TIMEOUT_S)
+            )
+        ),
+    )
     parser.add_argument(
         "--first-point-jump-rad",
         type=float,
-        default=float(os.environ.get("HC_TJ_FIRST_POINT_JUMP_RAD", "0.30")),
+        default=float(
+            os.environ.get(
+                "HC_TJ_FIRST_POINT_JUMP_RAD",
+                str(_DEFAULT_FIRST_POINT_JUMP_RAD),
+            )
+        ),
     )
     options = vars(parser.parse_args())
     profile = LIVE_ROBOT_PROFILES[options.pop("robot_type")]
-    urdf_path = options.pop("urdf_path")
-    if urdf_path is None:
-        installed_urdf = (
-            _REPOSITORY_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
-        )
-        urdf_path = (
-            installed_urdf
-            if profile.robot_name == "hc_tj" and installed_urdf.is_file()
-            else profile.urdf
-        )
+    urdf_path = options.pop("urdf_path") or profile.urdf
     return HcTjAsyncClientConfig(
         robot_profile=profile,
         urdf_path=urdf_path,
