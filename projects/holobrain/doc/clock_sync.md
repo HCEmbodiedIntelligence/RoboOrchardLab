@@ -1,18 +1,16 @@
 # Robot/client clock synchronization
 
-ROS feedback and control ownership timestamps require a common clock. Keep the
-robot's wired NTP server as the reference; do not mix independent time servers.
-Only one time synchronization service should adjust the inference computer.
+Active robot control checks ROS feedback and control-ownership source timestamps against the inference client's ROS clock. Keep the robot's wired NTP server as the single time reference; do not mix independent time servers or run multiple time-synchronization daemons on the inference computer.
 
-For systemd-timesyncd, run the single-parameter network helper (which writes
-`~/.config/holobrain/network.env`, updates `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`,
-and restarts `systemd-timesyncd`):
+## Configure `systemd-timesyncd`
+
+Run the single-parameter network helper (which writes `~/.config/holobrain/network.env`, updates `~/fastdds_inference_profile.xml`, `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`, and `~/.ssh/config`, then restarts `systemd-timesyncd`):
 
 ```sh
 ./projects/holobrain/scripts/set_hc_tj_robot_ip.sh 192.168.8.7
 ```
 
-Equivalent manual drop-in under `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`:
+Equivalent manual drop-in at `/etc/systemd/timesyncd.conf.d/robot-ntp.conf`:
 
 ```ini
 [Time]
@@ -24,33 +22,33 @@ PollIntervalMaxSec=32
 ConnectionRetrySec=5
 ```
 
-Use the actual robot wired IP if different. Close robot output and stop the
-inference client before restarting synchronization or making any large clock
-correction. Do not step clocks while controlling hardware. Keep a backup of the
-previous configuration. A displayed synchronized flag alone is not sufficient;
-verify measured offset with the checker and ROS source timestamp diagnostics.
+Replace `192.168.8.7` with the actual robot wired IPv4 if different. Stop the inference client and disable robot output before restarting time synchronization or stepping the clock.
 
-`start_hc_tj_ros_local.sh` runs the read-only clock checker before loading the
-model and again immediately before starting the client. It requires at least
-three consecutive good samples spanning two seconds, with absolute NTP offset
-at most 10 ms and round-trip time at most 20 ms. After 30 seconds without stable
-results it fails closed. `HC_TJ_NTP_SERVER` selects the robot's numeric wired
-IPv4 address. The check neither adjusts time nor enables robot output.
+## Startup & Manual Clock Check
 
-Manual check:
+`start_hc_tj_ros_local.sh` verifies `/etc/systemd/timesyncd.conf.d/robot-ntp.conf` alignment (unless `HC_TJ_SKIP_TIMESYNCD_CHECK=1`) and runs the read-only NTP checker twice: once before loading the model and again immediately before launching `hc_tj_async_client.py`.
+
+Robot IP resolution order (highest to lowest):
+1. CLI `--robot-ip` (or `--server` on `hc_tj_clock_check.py`)
+2. `HC_TJ_ROBOT_IP` environment variable
+3. `HC_TJ_NTP_SERVER` legacy environment variable
+4. `HC_TJ_ROBOT_IP` in `~/.config/holobrain/network.env` (override path via `HC_TJ_NETWORK_ENV`)
+5. Default `192.168.8.7`
+
+The checker requires at least **3 consecutive valid samples spanning ≥ 2 seconds**, with `|offset| ≤ 10 ms` and `RTT ≤ 20 ms`, failing closed after `--timeout` (default and maximum `30 s`). It never modifies system time or authorizes motion.
+
+Manual verification:
 
 ```sh
 python projects/holobrain/scripts/hc_tj_clock_check.py --server 192.168.8.7
 timedatectl timesync-status
 ```
 
-The launch check is not a replacement for runtime safety. The client logs
-`ownership_timing` and `feedback_timing` with source age and timestamps. After
-an AUTO grant, ownership timing violations pause execution and clear old
-trajectory state, using the same recovery path as feedback timing faults.
-Ordinary heartbeats cannot resume execution: after feedback is stable for one
-second, manually take over and release to a new AUTO grant. Replan from fresh
-observations. Other non-timing safety faults remain latched.
+## Runtime Safety Enforcement
 
-Directly launching the Python client bypasses the shell preflight, but does not
-bypass runtime freshness checks. Use the standard launcher for model control.
+Startup qualification does not replace runtime checks (`[motion-diag]` logs `feedback_timing` and `ownership_timing`):
+- **Joint feedback**: requires local receive age `≤ state_timeout_s` (`0.6 s` default) and, when `--enable-control` is active, ROS source timestamp age within `[-50 ms, state_timeout_s]`.
+- **Ownership**: `RobotControlGate` accepts `/status/control/ownership` only when source timestamp age is within `[-50 ms, 500 ms]`. After an `AUTO` grant in DAgger control mode, an ownership timing violation triggers the same pause lock as feedback timing faults.
+- **Recovery**: ordinary heartbeats cannot reopen a timing pause. In DAgger mode, after joint feedback progresses cleanly (intervals `≤ 0.1 s`) for **1.0 second**, the operator must switch to `MANUAL` and then issue a new `AUTO` grant (`epoch` increment) to replan from fresh observations. Without DAgger, timing faults latch until restart.
+
+Launching `hc_tj_async_client.py` directly skips the shell NTP preflight, while all runtime ROS timestamp checks remain active.
