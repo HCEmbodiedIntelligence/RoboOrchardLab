@@ -53,14 +53,17 @@ if str(REPOSITORY_ROOT) not in sys.path:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (  # noqa: E402
+    DEFAULT_X1_JOINT_POSITIONS,
+)
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
-    DEFAULT_JOINT_POSITIONS,
     HcTjAsyncClientConfig,
     _post_inference,
     _ros_node_class,
 )
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     CONTROL_JOINT_NAMES,
+    HAND_BINARY_JOINT_NAME,
     LEFT_HAND_CLOSED,
     LEFT_HAND_JOINT_NAMES,
     LEFT_HAND_OPEN,
@@ -70,6 +73,8 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
 )
 from projects.holobrain.scripts.replay_hc_tj_async import (  # noqa: E402
     _extrinsics_json,
+    _replay_robot_profile,
+    _replay_topic_summary,
 )
 from projects.holobrain.scripts.replay_hc_tj_mcap_urdf import (  # noqa: E402
     FINGER_MAX_POSITION_RAD,
@@ -126,8 +131,7 @@ class SimulationState:
             self.joint_command_count += 1
 
     def apply_hand_command(self, side: str, message: Any) -> None:
-        """Recover closure from the ten hand joints, with an optional label."""
-        names = tuple(message.name)
+        """Recover model closure from ten finger targets and a binary label."""
         positions = np.asarray(message.position, dtype=np.float64)
         if side == "right":
             expected_names = RIGHT_HAND_JOINT_NAMES
@@ -139,18 +143,20 @@ class SimulationState:
             closure_label = "L_ban"
         else:
             raise ValueError("side must be 'right' or 'left'")
-        if names not in (expected_names, (*expected_names, closure_label)) or (
-            positions.shape != (len(names),)
+        if (
+            tuple(message.name) != (*expected_names, HAND_BINARY_JOINT_NAME)
+            or positions.shape != (len(expected_names) + 1,)
+            or not np.all(np.isfinite(positions))
+            or positions[-1] not in (0.0, 1.0)
         ):
-            raise ValueError(
-                f"{side} hand command must use its 10-axis map with an "
-                f"optional trailing {closure_label} label"
-            )
-        # The ROS client appends a binary label alongside the finger positions.
-        finger_positions = positions[: len(expected_names)]
+            raise ValueError(f"invalid {side} finger targets or gripper_bin")
         delta = closed - opened
-        closure = np.dot(finger_positions - opened, delta) / np.dot(
-            delta, delta
+        closure = float(
+            np.clip(
+                np.dot(positions[:-1] - opened, delta) / np.dot(delta, delta),
+                0,
+                1,
+            )
         )
         closure = float(np.clip(closure, 0, 1))
         with self.lock:
@@ -425,7 +431,9 @@ def run_simulation(
         )
     sample = dataset[sample_index]
     state = SimulationState(
-        joint_positions=np.asarray(DEFAULT_JOINT_POSITIONS, dtype=np.float64)
+        joint_positions=np.asarray(
+            DEFAULT_X1_JOINT_POSITIONS, dtype=np.float64
+        )
     )
     preview = _rgb_depth_preview(sample)
     preview_lock = threading.Lock()
@@ -485,16 +493,8 @@ def run_simulation(
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
-        topics = {
-            "color_topic": f"{TOPIC_PREFIX}/color",
-            "depth_topic": f"{TOPIC_PREFIX}/depth",
-            "calibration_topic": f"{TOPIC_PREFIX}/calibration",
-            "extrinsics_topic": f"{TOPIC_PREFIX}/extrinsics",
-            "joint_state_topic": f"{TOPIC_PREFIX}/joint_states",
-            "joint_command_topic": f"{TOPIC_PREFIX}/joint_cmd",
-            "right_hand_topic": f"{TOPIC_PREFIX}/right_hand",
-            "left_hand_topic": f"{TOPIC_PREFIX}/left_hand",
-        }
+        profile = _replay_robot_profile(TOPIC_PREFIX)
+        camera = profile.cameras[0]
         config = HcTjAsyncClientConfig(
             server_url=(
                 f"http://{server_host}:{port}/{server_name}/hc_tj_async/v1"
@@ -507,7 +507,7 @@ def run_simulation(
             control_hz=SIMULATION_CONTROL_HZ,
             first_point_jump_rad=1.0,
             state_timeout_s=state_timeout_s,
-            **topics,
+            robot_profile=profile,
         )
         base_client_class = _ros_node_class()
 
@@ -562,8 +562,8 @@ def run_simulation(
                     super()._inference_tick()
                     return
                 with self._lock:
-                    received_action_chunk = self._received_action_chunk
-                if not received_action_chunk:
+                    has_trajectory = self._native_actions is not None
+                if not has_trajectory:
                     super()._inference_tick()
                     return
                 summary = state.summary()
@@ -601,19 +601,19 @@ def run_simulation(
                 raise RuntimeError(f"HC-TJ client fault: {fault}")
 
         color_pub = driver.create_publisher(
-            CompressedImage, topics["color_topic"], reliable
+            CompressedImage, camera.color, reliable
         )
         depth_pub = driver.create_publisher(
-            CompressedImage, topics["depth_topic"], reliable
+            CompressedImage, camera.depth, reliable
         )
         joints_pub = driver.create_publisher(
-            JointState, topics["joint_state_topic"], reliable
+            JointState, profile.joint_state, reliable
         )
         calibration_pub = driver.create_publisher(
-            String, topics["calibration_topic"], latched
+            String, camera.calibration, latched
         )
         extrinsics_pub = driver.create_publisher(
-            String, topics["extrinsics_topic"], latched
+            String, camera.extrinsics, latched
         )
 
         def guarded(callback: Callable[[Any], None]) -> Callable[[Any], None]:
@@ -628,13 +628,13 @@ def run_simulation(
 
         driver.create_subscription(
             JointState,
-            topics["joint_command_topic"],
+            profile.joint_command,
             guarded(state.apply_joint_command),
             reliable,
         )
         driver.create_subscription(
             JointState,
-            topics["right_hand_topic"],
+            profile.right_hand,
             guarded(
                 lambda message: state.apply_hand_command("right", message)
             ),
@@ -642,7 +642,7 @@ def run_simulation(
         )
         driver.create_subscription(
             JointState,
-            topics["left_hand_topic"],
+            profile.left_hand,
             guarded(lambda message: state.apply_hand_command("left", message)),
             hand_qos,
         )
@@ -733,7 +733,7 @@ def run_simulation(
                     "sample_index": sample_index,
                     "instruction": config.instruction,
                     "server_url": config.server_url,
-                    "topics": topics,
+                    "topics": _replay_topic_summary(profile),
                     "grad_cam": grad_cam,
                     "grad_cam_joint": grad_cam_joint,
                     "grad_cam_step": grad_cam_step,

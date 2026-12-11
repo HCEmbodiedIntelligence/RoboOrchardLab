@@ -40,8 +40,8 @@ __all__ = [
 
 config = copy.deepcopy(_common_config)
 config.update(
-    training_datasets=["dev_test"],
-    deploy_datasets=["dev_test"],
+    training_datasets=["dev_test_task_progress"],
+    deploy_datasets=["dev_test_task_progress"],
     batch_size=2,
     step_log_freq=50,
     save_step_freq=5000,

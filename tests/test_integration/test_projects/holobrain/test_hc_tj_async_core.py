@@ -15,18 +15,19 @@
 # permissions and limitations under the License.
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS,
+    X1_REAL,
+)
 from projects.holobrain.scripts.hc_tj_async_client import (
-    DEFAULT_JOINT_POSITIONS,
     HcTjAsyncClientConfig,
     ObservationBuffer,
     _other_publisher_names,
-    _state_is_stale,
 )
 from projects.holobrain.scripts.hc_tj_async_core import (
     ACTION_HZ,
@@ -53,8 +54,7 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     validate_inference_response,
 )
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
-URDF_PATH = REPOSITORY_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
+URDF_PATH = X1_REAL.urdf
 
 
 def _request_kwargs() -> dict:
@@ -318,7 +318,7 @@ class TestTrajectoryAndSafety:
         )
 
     def test_default_posture_matches_the_17_axis_control_order(self):
-        assert len(DEFAULT_JOINT_POSITIONS) == len(CONTROL_JOINT_NAMES)
+        assert len(DEFAULT_X1_JOINT_POSITIONS) == len(CONTROL_JOINT_NAMES)
         assert CONTROL_JOINT_NAMES == (
             "Joint1_R",
             "Joint2_R",
@@ -338,7 +338,7 @@ class TestTrajectoryAndSafety:
             "leg_2",
             "zhi",
         )
-        assert DEFAULT_JOINT_POSITIONS == pytest.approx(
+        assert DEFAULT_X1_JOINT_POSITIONS == pytest.approx(
             (
                 -1.130321733036805,
                 -0.7488408179558761,
@@ -486,26 +486,29 @@ class TestObservationAndConfiguration:
         )
         assert config.enable_control is False
         assert config.camera_timeout_s == 1.0
-        assert config.color_topic == (
+        assert config.robot_profile.cameras[0].color == (
             "/observation/cameras/head/color/compressed"
         )
-        assert config.depth_topic == (
+        assert config.robot_profile.cameras[0].depth == (
             "/observation/cameras/head/depth/compressed"
         )
-        assert config.calibration_topic == (
-            "/observation/cameras/head/calibration"
+        assert config.robot_profile.cameras[0].calibration == (
+            "/observation/cameras/head/camera_info"
         )
-        assert config.extrinsics_topic == (
+        assert config.robot_profile.cameras[0].extrinsics == (
             "/observation/cameras/head/extrinsics"
         )
-        assert config.joint_state_topic == "/observation/joint_states"
-        assert config.joint_command_topic == "/hc_teleop/joint_cmd"
-        assert config.right_hand_topic == ("/hc_teleop/joint_cmd_finger_right")
-        assert config.left_hand_topic == ("/hc_teleop/joint_cmd_finger_left")
-
-    def test_state_timeout_boundary(self):
-        assert not _state_is_stale(10.25, 10.0, 0.25)
-        assert _state_is_stale(10.250001, 10.0, 0.25)
+        assert config.robot_profile.joint_state == "/observation/joint_states"
+        assert config.robot_profile.joint_command == "/hc_teleop/joint_cmd"
+        assert config.robot_profile.right_hand == (
+            "/hc_teleop/joint_cmd_finger_right"
+        )
+        assert config.robot_profile.left_hand == (
+            "/hc_teleop/joint_cmd_finger_left"
+        )
+        assert config.inference_hz == 15.0
+        assert config.state_timeout_s == 0.6
+        assert config.first_point_jump_rad == 2.0
 
     def test_competing_publisher_filter_excludes_only_self(self):
         infos = [

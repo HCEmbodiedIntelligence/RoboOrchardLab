@@ -34,6 +34,7 @@ __all__ = [
     "ARM_JOINT_NAMES",
     "ArmCommandLimiter",
     "CONTROL_JOINT_NAMES",
+    "HAND_BINARY_JOINT_NAME",
     "HC_TJ_JOINT_NAMES",
     "HcTjInferenceRequest",
     "LEFT_HAND_CLOSED",
@@ -45,18 +46,24 @@ __all__ = [
     "RIGHT_HAND_OPEN",
     "TimedValue",
     "arm_actions",
+    "base_to_zhi_transform",
+    "gripper_hand_command",
     "hand_command",
+    "hand_command_with_binary",
     "interpolate_actions",
     "load_arm_joint_limits",
-    "measured_hand_closures",
     "nearest_timed_value",
     "parse_camera_calibration",
+    "parse_camera_info_msg",
     "parse_robot_camera_extrinsics",
+    "parse_transform_stamped_extrinsics",
+    "project_joint_positions",
     "sample_actions",
     "trim_elapsed_actions",
     "validate_action_chunk",
     "validate_inference_request",
     "validate_inference_response",
+    "x1_camera_to_zhi_transform",
 ]
 
 ACTION_HZ = 30
@@ -65,6 +72,7 @@ RIGHT_ARM_JOINT_NAMES = tuple(f"Joint{i}_R" for i in range(1, 8))
 LEFT_ARM_JOINT_NAMES = tuple(f"Joint{i}_L" for i in range(1, 8))
 ARM_JOINT_NAMES = RIGHT_ARM_JOINT_NAMES + LEFT_ARM_JOINT_NAMES
 CONTROL_JOINT_NAMES = ARM_JOINT_NAMES + ("leg_1", "leg_2", "zhi")
+HAND_BINARY_JOINT_NAME = "gripper_bin"
 HC_TJ_JOINT_NAMES = (
     *RIGHT_ARM_JOINT_NAMES,
     "R_ban",
@@ -450,39 +458,6 @@ def arm_actions(actions: np.ndarray) -> np.ndarray:
     return np.concatenate((values[..., :7], values[..., 8:15]), axis=-1)
 
 
-def measured_hand_closures(
-    names: Sequence[str], positions: Sequence[float]
-) -> tuple[float, float]:
-    """Project measured finger positions onto the right/left closure axes.
-
-    Both complete ten-joint hands are required. This is a least-squares
-    observation projection using the same open/closed calibration as output,
-    not feedback synthesized from the previous command.
-    """
-    if len(names) != len(positions) or len(set(names)) != len(names):
-        raise ValueError("invalid measured hand names or positions")
-    values = dict(zip(names, positions, strict=True))
-    closures = []
-    for joints, opened, closed in (
-        (RIGHT_HAND_JOINT_NAMES, RIGHT_HAND_OPEN, RIGHT_HAND_CLOSED),
-        (LEFT_HAND_JOINT_NAMES, LEFT_HAND_OPEN, LEFT_HAND_CLOSED),
-    ):
-        if not set(joints) <= values.keys():
-            raise ValueError("both measured hands are required")
-        measured = np.asarray([values[name] for name in joints], dtype=float)
-        if not np.all(np.isfinite(measured)):
-            raise ValueError("measured hands must be finite")
-        axis = closed - opened
-        closures.append(
-            float(
-                np.clip(
-                    np.dot(measured - opened, axis) / np.dot(axis, axis), 0, 1
-                )
-            )
-        )
-    return closures[0], closures[1]
-
-
 def hand_command(
     side: str, closure: float
 ) -> tuple[tuple[str, ...], np.ndarray]:
@@ -502,6 +477,65 @@ def hand_command(
             LEFT_HAND_OPEN + value * (LEFT_HAND_CLOSED - LEFT_HAND_OPEN)
         )
     raise ValueError("side must be 'right' or 'left'")
+
+
+def hand_command_with_binary(
+    side: str, closure: float, *, threshold: float = 0.5
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Map closure to ten finger positions followed by ``gripper_bin``."""
+    if not math.isfinite(closure):
+        raise ValueError("hand closure must be finite")
+    clipped = float(np.clip(closure, 0.0, 1.0))
+    names, positions = hand_command(side, clipped)
+    return (
+        (*names, HAND_BINARY_JOINT_NAME),
+        np.append(positions, float(clipped >= threshold)),
+    )
+
+
+def gripper_hand_command(
+    closure: float, *, threshold: float = 0.5
+) -> tuple[tuple[str, ...], np.ndarray]:
+    """Build ``('gripper', 'gripper_bin')`` hand JointState payload."""
+    if not math.isfinite(closure):
+        raise ValueError("hand closure must be finite")
+    clipped = float(np.clip(closure, 0.0, 1.0))
+    return (
+        ("gripper", HAND_BINARY_JOINT_NAME),
+        np.asarray([clipped, float(clipped >= threshold)], dtype=np.float64),
+    )
+
+
+def project_joint_positions(
+    names: Sequence[str],
+    positions: Sequence[float],
+    selected: tuple[str, ...],
+    *,
+    exact_order: tuple[str, ...] | None = None,
+) -> np.ndarray:
+    """Validate a ROS ``JointState`` sample and project ``selected`` joints.
+
+    When ``exact_order`` is provided, ``names`` must match it positionally.
+    Otherwise, ``selected`` joints are extracted by name after rejecting
+    duplicate names, missing joints, length mismatches, or non-finite values.
+    """
+    name_tuple = tuple(names)
+    if exact_order is not None and name_tuple != exact_order:
+        raise ValueError(
+            "joint feedback order does not match expected profile layout"
+        )
+    raw = np.asarray(positions, dtype=np.float64)
+    if raw.ndim != 1 or len(raw) != len(name_tuple):
+        raise ValueError("joint feedback positions must match joint names")
+    indices = {name: index for index, name in enumerate(name_tuple)}
+    if len(indices) != len(name_tuple) or not set(selected) <= indices.keys():
+        raise ValueError(
+            f"joint feedback duplicate or missing required joints: {selected}"
+        )
+    projected = raw[[indices[name] for name in selected]]
+    if not np.all(np.isfinite(projected)):
+        raise ValueError("joint feedback must be finite")
+    return projected
 
 
 def load_arm_joint_limits(
@@ -567,12 +601,12 @@ class ArmCommandLimiter:
     lower: np.ndarray
     upper: np.ndarray
     max_velocity_rad_s: float = 0.25
-    previous: np.ndarray | None = None
+    previous_command: np.ndarray | None = None
     position_clipped: int = 0
     velocity_clipped: int = 0
     max_clip_rad: float = 0.0
     max_acceleration_rad_s2: float | None = None
-    previous_velocity: np.ndarray = field(
+    previous_command_velocity: np.ndarray = field(
         default_factory=lambda: np.zeros(14), init=False
     )
 
@@ -598,8 +632,8 @@ class ArmCommandLimiter:
         feedback = np.asarray(feedback_arm, dtype=np.float64)
         if feedback.shape != (14,) or not np.all(np.isfinite(feedback)):
             raise ValueError("feedback_arm must be finite with shape [14]")
-        self.previous = np.clip(feedback, self.lower, self.upper)
-        self.previous_velocity = np.zeros(14)
+        self.previous_command = np.clip(feedback, self.lower, self.upper)
+        self.previous_command_velocity = np.zeros(14)
 
     def step(
         self,
@@ -615,7 +649,7 @@ class ArmCommandLimiter:
         braking faster than the acceleration bound; the next step accelerates
         from the velocity realized over ``period_seconds``, not the cap time.
         """
-        if self.previous is None:
+        if self.previous_command is None:
             raise RuntimeError("reset() must be called before step()")
         target = np.asarray(target_arm, dtype=np.float64)
         if target.shape != (14,) or not np.all(np.isfinite(target)):
@@ -628,12 +662,12 @@ class ArmCommandLimiter:
             raise ValueError("max_step_seconds must be finite and positive")
         bounded = np.clip(target, self.lower, self.upper)
         max_delta = self.max_velocity_rad_s * period_seconds
-        command = self.previous + np.clip(
-            bounded - self.previous, -max_delta, max_delta
+        command = self.previous_command + np.clip(
+            bounded - self.previous_command, -max_delta, max_delta
         )
         if self.max_acceleration_rad_s2 is not None:
             acceleration = self.max_acceleration_rad_s2
-            error = bounded - self.previous
+            error = bounded - self.previous_command
             # Reserve this step's travel before braking to a stationary target.
             half_step = acceleration * period_seconds / 2
             braking_speed = (
@@ -644,28 +678,30 @@ class ArmCommandLimiter:
                 np.minimum(np.abs(error) / period_seconds, braking_speed),
                 self.max_velocity_rad_s,
             )
-            velocity = self.previous_velocity + np.clip(
-                desired_velocity - self.previous_velocity,
+            velocity = self.previous_command_velocity + np.clip(
+                desired_velocity - self.previous_command_velocity,
                 -acceleration * period_seconds,
                 acceleration * period_seconds,
             )
             command = np.clip(
-                self.previous + velocity * period_seconds,
+                self.previous_command + velocity * period_seconds,
                 self.lower,
                 self.upper,
             )
         if max_step_seconds is not None:
             step_limit = self.max_velocity_rad_s * max_step_seconds
-            command = self.previous + np.clip(
-                command - self.previous, -step_limit, step_limit
+            command = self.previous_command + np.clip(
+                command - self.previous_command, -step_limit, step_limit
             )
-        self.previous_velocity = (command - self.previous) / period_seconds
+        self.previous_command_velocity = (
+            command - self.previous_command
+        ) / period_seconds
         self.position_clipped += int(np.any(np.abs(target - bounded) > 1e-9))
         self.velocity_clipped += int(np.any(np.abs(bounded - command) > 1e-9))
         self.max_clip_rad = max(
             self.max_clip_rad, float(np.max(np.abs(target - command)))
         )
-        self.previous = command
+        self.previous_command = command
         return command.copy()
 
 
@@ -700,14 +736,163 @@ def nearest_timed_value(
     return selected
 
 
-def parse_camera_calibration(payload: str | dict[str, Any]) -> np.ndarray:
+def _axis_angle_transform(
+    xyz: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    angle: float,
+) -> np.ndarray:
+    if not math.isfinite(angle):
+        raise ValueError("joint angle must be finite")
+    c, s = math.cos(angle), math.sin(angle)
+    t = 1.0 - c
+    ax, ay, az = axis
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm <= 1e-12:
+        raise ValueError("joint axis must be non-zero")
+    x, y, z = ax / norm, ay / norm, az / norm
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = np.asarray(
+        [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ],
+        dtype=np.float64,
+    )
+    mat[:3, 3] = np.asarray(xyz, dtype=np.float64)
+    return mat
+
+
+def base_to_zhi_transform(
+    leg_1: float, leg_2: float, zhi: float
+) -> np.ndarray:
+    """Compute exact X1 URDF ``base_link -> zhi_Link`` transform."""
+    t1 = _axis_angle_transform(
+        (0.14903, -0.072533, 0.347), (0.0, -1.0, 0.0), float(leg_1)
+    )
+    t2 = _axis_angle_transform(
+        (0.0026826, 0.00018389, 0.37383), (0.0, 1.0, 0.0), float(leg_2)
+    )
+    t3 = _axis_angle_transform(
+        (0.0, -0.0066, 0.35), (0.0, 1.0, 0.0), float(zhi)
+    )
+    return t1 @ t2 @ t3
+
+
+def parse_camera_info_msg(message: Any) -> np.ndarray:
+    """Parse ``sensor_msgs/msg/CameraInfo`` into a 4x4 RGB intrinsic matrix."""
+    try:
+        width = int(message.width)
+        height = int(message.height)
+        if width <= 0 or height <= 0:
+            raise ValueError("CameraInfo width/height must be positive")
+        k = np.asarray(list(message.k), dtype=np.float64)
+        d = np.asarray(list(message.d), dtype=np.float64)
+        if k.shape != (9,) or not np.all(np.isfinite(k)):
+            raise ValueError("CameraInfo K must have 9 finite numbers")
+        if not np.all(np.isfinite(d)):
+            raise ValueError("CameraInfo D must be finite")
+        fx, fy, cx, cy = float(k[0]), float(k[4]), float(k[2]), float(k[5])
+        if min(fx, fy) <= 0.0:
+            raise ValueError("CameraInfo focal lengths must be positive")
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid CameraInfo message: {error}") from error
+    intrinsic = np.eye(4, dtype=np.float64)
+    intrinsic[0, 0], intrinsic[1, 1] = fx, fy
+    intrinsic[0, 2], intrinsic[1, 2] = cx, cy
+    return intrinsic
+
+
+def x1_camera_to_zhi_transform(
+    message: Any,
+    *,
+    waist_positions: tuple[float, ...] | None = None,
+) -> np.ndarray:
+    """Resolve an X1 ``TransformStamped`` pose into camera-to-``zhi_Link``.
+
+    Returned 4x4 matrix maps camera coordinates into ``zhi_Link`` (matching
+    ``BatchFrameTransform(parent_frame_id='zhi_Link', ...)`).
+    """
+    try:
+        frame_id = str(message.header.frame_id).strip()
+        tr = message.transform.translation
+        rot = message.transform.rotation
+        translation = np.asarray([tr.x, tr.y, tr.z], dtype=np.float64)
+        quat_xyzw = np.asarray([rot.x, rot.y, rot.z, rot.w], dtype=np.float64)
+        if not np.all(np.isfinite(translation)) or not np.all(
+            np.isfinite(quat_xyzw)
+        ):
+            raise ValueError("translation/rotation must be finite")
+        norm = float(np.linalg.norm(quat_xyzw))
+        if not math.isclose(norm, 1.0, abs_tol=1e-5):
+            raise ValueError("transform quaternion must be normalized")
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(
+            f"invalid TransformStamped extrinsics: {error}"
+        ) from error
+
+    x, y, z, w = quat_xyzw / norm
+    rotation = np.asarray(
+        [
+            [
+                1 - 2 * (y * y + z * z),
+                2 * (x * y - z * w),
+                2 * (x * z + y * w),
+            ],
+            [
+                2 * (x * y + z * w),
+                1 - 2 * (x * x + z * z),
+                2 * (y * z - x * w),
+            ],
+            [
+                2 * (x * z - y * w),
+                2 * (y * z + x * w),
+                1 - 2 * (x * x + y * y),
+            ],
+        ],
+        dtype=np.float64,
+    )
+    cam_to_parent = np.eye(4, dtype=np.float64)
+    cam_to_parent[:3, :3] = rotation
+    cam_to_parent[:3, 3] = translation
+
+    if frame_id == "zhi_Link":
+        return cam_to_parent
+    if frame_id == "base_link":
+        if waist_positions is None or len(waist_positions) != 3:
+            raise ValueError(
+                "waist_positions (leg_1, leg_2, zhi) required for "
+                "base_link extrinsics"
+            )
+        zhi_to_base = base_to_zhi_transform(*waist_positions)
+        return np.linalg.inv(zhi_to_base) @ cam_to_parent
+    raise ValueError(
+        f"unsupported extrinsics frame_id {frame_id!r}; "
+        "expected 'base_link' or 'zhi_Link'"
+    )
+
+
+def parse_transform_stamped_extrinsics(
+    message: Any,
+    *,
+    waist_positions: tuple[float, ...] | None = None,
+) -> np.ndarray:
+    """Parse ``TransformStamped`` into model world-to-camera ``zhi_to_eye``."""
+    return np.linalg.inv(
+        x1_camera_to_zhi_transform(message, waist_positions=waist_positions)
+    )
+
+
+def parse_camera_calibration(
+    payload: str | dict[str, Any], *, camera_name: str = "eye"
+) -> np.ndarray:
     """Parse ``hc_camera_calibration/v1`` into a 4x4 RGB intrinsic matrix."""
     data = json.loads(payload) if isinstance(payload, str) else payload
     try:
         if data["schema"] != "hc_camera_calibration/v1":
             raise ValueError("unsupported schema")
-        if data["camera"] != "eye":
-            raise ValueError("camera must be 'eye'")
+        if data["camera"] != camera_name:
+            raise ValueError(f"camera must be {camera_name!r}")
         color = data["resolution"]["color"]
         depth = data["resolution"]["depth"]
         if (color["width"], color["height"]) != (
@@ -734,28 +919,32 @@ def parse_camera_calibration(payload: str | dict[str, Any]) -> np.ndarray:
 
 def parse_robot_camera_extrinsics(
     payload: str | dict[str, Any],
+    *,
+    reference_frame: str = "zhi_Link",
+    child_frame: str = "camera_head",
 ) -> np.ndarray:
-    """Parse the static camera pose into ``zhi_Link -> eye``.
+    """Parse static JSON camera pose into reference-to-camera (world2cam).
 
-    The JSON transform describes the model camera frame ``eye`` relative to
-    ``zhi_Link`` (stored as ``eye -> zhi_Link``), so this function returns its
-    inverse for the model's historical world-to-camera input.
+    The JSON transform describes ``child_frame`` in ``reference_frame``
+    coordinates (camera-to-reference), so its inverse maps vectors from
+    ``reference_frame`` into the camera frame.
     """
     data = json.loads(payload) if isinstance(payload, str) else payload
     try:
         if data["schema"] != "hc_robot_camera_extrinsics/v1":
             raise ValueError("unsupported schema")
-        if data["common_frame"] != "zhi_Link":
-            raise ValueError("common_frame must be 'zhi_Link'")
+        if data["common_frame"] != reference_frame:
+            raise ValueError(f"common_frame must be {reference_frame!r}")
         matches = [
             item
             for item in data["transforms"]
-            if item.get("parent_frame") == "zhi_Link"
-            and item.get("child_frame") == "camera_head"
+            if item.get("parent_frame") == reference_frame
+            and item.get("child_frame") == child_frame
         ]
         if len(matches) != 1:
             raise ValueError(
-                "exactly one zhi_Link -> camera_head entry is required"
+                f"exactly one {reference_frame} -> {child_frame} entry "
+                "is required"
             )
         translation = np.asarray(matches[0]["translation_m"], dtype=np.float64)
         quat_xyzw = np.asarray(matches[0]["rotation_xyzw"], dtype=np.float64)
@@ -792,7 +981,7 @@ def parse_robot_camera_extrinsics(
             ],
         ]
     )
-    eye_to_zhi_mat = np.eye(4, dtype=np.float64)
-    eye_to_zhi_mat[:3, :3] = rotation
-    eye_to_zhi_mat[:3, 3] = translation
-    return np.linalg.inv(eye_to_zhi_mat)
+    cam_to_ref_mat = np.eye(4, dtype=np.float64)
+    cam_to_ref_mat[:3, :3] = rotation
+    cam_to_ref_mat[:3, 3] = translation
+    return np.linalg.inv(cam_to_ref_mat)

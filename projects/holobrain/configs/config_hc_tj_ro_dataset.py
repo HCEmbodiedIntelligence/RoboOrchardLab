@@ -14,188 +14,109 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""HoloBrain dataset configuration for the hc_tj dual-arm recording."""
+"""HoloBrain dataset configuration for hc_tj robots described by profiles."""
 
 from __future__ import annotations
-import uuid
-import xml.etree.ElementTree as ET
-from pathlib import Path
 import logging
+import uuid
+from functools import lru_cache
+from glob import glob
+from pathlib import Path
 
 from dataset_factory import (
     processor_register,
     train_dataset_register,
     validation_dataset_register,
 )
+from hc_tj_mcap_profiles import (
+    ARM_JOINT_NAMES,
+    HOLOBRAIN_JOINT_NAMES,
+    ROBOT_PROFILES,
+)
+
+# Importing hc_tj_mcap_profiles puts the repository root on sys.path.
+from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
+    load_arm_joint_limits,
+)
 
 __all__ = ["build_datasets", "build_processors", "build_transforms"]
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_URDF_PATH = (
-    _REPO_ROOT
-    / "hc_assets"
-    / "hc_tj_description"
-    / "urdf"
-    / "hc_tj_robot.urdf"
-)
-_ARM_ONLY_DATASET_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "arrow_dataset" / "hc_tj"
-)
-_RIGHT_JOINT_NAMES = [f"Joint{i}_R" for i in range(1, 8)]
-_LEFT_JOINT_NAMES = [f"Joint{i}_L" for i in range(1, 8)]
-_ARM_JOINT_NAMES = _RIGHT_JOINT_NAMES + _LEFT_JOINT_NAMES
-_GRIPPER_SCALE_SHIFT = (0.5, 0.5)
+_DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "arrow_dataset"
 
 
-def _arm_joint_scale_shift_from_urdf(urdf: Path) -> list[list[float]]:
-    root = ET.parse(urdf).getroot()
-    limits: dict[str, tuple[float, float]] = {}
-    for joint in root.findall("joint"):
-        limit = joint.find("limit")
-        if (
-            limit is None
-            or "lower" not in limit.attrib
-            or "upper" not in limit.attrib
-        ):
-            continue
-        limits[joint.attrib["name"]] = (
-            float(limit.attrib["lower"]),
-            float(limit.attrib["upper"]),
-        )
-    missing = [name for name in _ARM_JOINT_NAMES if name not in limits]
-    if missing:
-        raise ValueError(f"hc_tj URDF is missing joint limits for {missing}")
-    return [
-        [(upper - lower) / 2, (upper + lower) / 2]
-        for lower, upper in (limits[name] for name in _ARM_JOINT_NAMES)
-    ]
-
-
-def _joint_scale_shift_from_urdf(urdf: Path) -> list[list[float]]:
-    arm_scale_shift = _arm_joint_scale_shift_from_urdf(urdf)
-    return (
-        arm_scale_shift[:7]
-        + [list(_GRIPPER_SCALE_SHIFT)]
-        + arm_scale_shift[7:]
-        + [list(_GRIPPER_SCALE_SHIFT)]
-    )
-
-
-def _base_to_zhi_from_zero_pose(urdf: Path) -> list[list[float]]:
-    """Return base_link -> zhi_Link at the excluded torso's zero pose."""
+@lru_cache
+def _robot_kinematics(robot_type: str):
+    """Return arm scale/shift, FK arm joint ids, and root -> reference."""
     import pytorch_kinematics as pk
     import torch
 
-    chain = pk.build_chain_from_urdf(urdf.read_bytes())
-    parameter_names = chain.get_joint_parameter_names()
-    parameter_indices = {
-        name: index for index, name in enumerate(parameter_names)
-    }
-    right_indices = [parameter_indices[name] for name in _RIGHT_JOINT_NAMES]
-    left_indices = [parameter_indices[name] for name in _LEFT_JOINT_NAMES]
-    if right_indices != list(range(5, 12)) or left_indices != list(
-        range(13, 20)
-    ):
-        raise ValueError(
-            "hc_tj URDF joint parameter order changed: expected right "
-            "[5..11] and left [13..19]"
-        )
-    zero = torch.zeros((1, len(parameter_names)), dtype=torch.float32)
-    # pytorch_kinematics returns zhi_Link -> base_link. The transform chain's
-    # historical T_base2world field needs base_link -> zhi_Link.
-    zhi_to_base_mat = chain.forward_kinematics(zero)["zhi_Link"].get_matrix()[
-        0
+    profile = ROBOT_PROFILES[robot_type]
+    lower, upper = load_arm_joint_limits(profile.urdf)
+    scale_shift = [
+        [float(hi - lo) / 2, float(hi + lo) / 2]
+        for lo, hi in zip(lower, upper, strict=True)
     ]
-    return torch.linalg.inv(zhi_to_base_mat).tolist()
+    chain = pk.build_chain_from_urdf(profile.urdf.read_bytes())
+    names = chain.get_joint_parameter_names()
+    arm_joint_id = [
+        [names.index(name) for name in ARM_JOINT_NAMES[:7]],
+        [names.index(name) for name in ARM_JOINT_NAMES[7:]],
+    ]
+    zero = torch.zeros((1, len(names)), dtype=torch.float32)
+    # pytorch_kinematics returns reference -> root. The historical
+    # T_base2world field needs root -> reference.
+    ref_to_root_mat = chain.forward_kinematics(zero)[
+        profile.reference_frame
+    ].get_matrix()[0]
+    root_to_ref = torch.linalg.inv(ref_to_root_mat).tolist()
+    return scale_shift, arm_joint_id, root_to_ref
+
+
+def _dataset(robot_type: str, data_paths: list[str], has_grippers=True):
+    """Build one dataset entry whose robot parameters come from a profile."""
+    profile = ROBOT_PROFILES[robot_type]
+    scale_shift, arm_joint_id, root_to_ref = _robot_kinematics(robot_type)
+    gripper = [[0.5, 0.5]]
+    return {
+        "robot_type": robot_type,
+        "data_paths": data_paths,
+        "urdf": str(profile.urdf),
+        "cam_names": [camera.column for camera in profile.cameras],
+        "joint_names": (
+            HOLOBRAIN_JOINT_NAMES if has_grippers else ARM_JOINT_NAMES
+        ),
+        "arm_joint_id": arm_joint_id,
+        "finger_keys": (
+            [list(links) for links in profile.finger_links]
+            if has_grippers
+            else [[], []]
+        ),
+        "has_grippers": has_grippers,
+        "joint_scale_shift": (
+            scale_shift[:7] + gripper + scale_shift[7:] + gripper
+            if has_grippers
+            else scale_shift
+        ),
+        "T_base2world": root_to_ref,
+    }
 
 
 dataset_config = {
-    "hc_tj": {
-        "data_paths": [
-            "/data/workspaces/RoboOrchardLab/projects/holobrain/data/arrow_dataset/grasp_red_snack"
-        ],
-        "urdf": str(_URDF_PATH),
-        "cam_names": ["head"],
-        "joint_names": tuple(
-            _ARM_JOINT_NAMES[:7] + ["R_ban"] + _ARM_JOINT_NAMES[7:] + ["L_ban"]
-        ),
-        "finger_keys": [["R_ban_Link"], ["L_ban_Link"]],
-        "has_grippers": True,
-        "joint_scale_shift": _joint_scale_shift_from_urdf(_URDF_PATH),
-        "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
-    },
-    "hc_tj_1020_test": {
-        "data_paths": [
-            "/mnt/data/hq_workspace/holobrain/data/hc_tj_261020_test"
-        ],
-        "urdf": str(_URDF_PATH),
-        "cam_names": ["head"],
-        "joint_names": tuple(
-            _ARM_JOINT_NAMES[:7] + ["R_ban"] + _ARM_JOINT_NAMES[7:] + ["L_ban"]
-        ),
-        "finger_keys": [["R_ban_Link"], ["L_ban_Link"]],
-        "has_grippers": True,
-        "joint_scale_shift": _joint_scale_shift_from_urdf(_URDF_PATH),
-        "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
-    },
+    "hc_tj": _dataset("X1_old", [str(_DATA_DIR / "grasp_red_snack")]),
+    "hc_tj_1020_test": _dataset(
+        "X1_old", ["/mnt/data/hq_workspace/holobrain/data/hc_tj_261020_test"]
+    ),
+    "hc_tj_14dof": _dataset(
+        "X1_old", [str(_DATA_DIR / "hc_tj")], has_grippers=False
+    ),
     "dev_test": {
-        "data_paths": [
-            "/home/hc-em/workspace/workspaces/RoboOrchardLab/projects/holobrain/data/arrow_dataset/hc_tj_261026"
-        ],
-        "urdf": str(_URDF_PATH),
-        "cam_names": ["head"],
-        "joint_names": tuple(
-            _ARM_JOINT_NAMES[:7] + ["R_ban"] + _ARM_JOINT_NAMES[7:] + ["L_ban"]
-        ),
-        "finger_keys": [["R_ban_Link"], ["L_ban_Link"]],
-        "has_grippers": True,
-        "joint_scale_shift": _joint_scale_shift_from_urdf(_URDF_PATH),
-        "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
-    },
-    # "dev_test": {
-    #     "data_paths": [
-    #         "/home/hc-em/workspace/workspaces/RoboOrchardLab/projects/holobrain/data/arrow_dataset/grasp_red_snack"
-    #     ],
-    #     "urdf": str(_URDF_PATH),
-    #     "cam_names": ["head"],
-    #     "joint_names": tuple(
-    #         _ARM_JOINT_NAMES[:7] + ["R_ban"] + _ARM_JOINT_NAMES[7:] + ["L_ban"]
-    #     ),
-    #     "finger_keys": [["R_ban_Link"], ["L_ban_Link"]],
-    #     "has_grippers": True,
-    #     "joint_scale_shift": _joint_scale_shift_from_urdf(_URDF_PATH),
-    #     "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
-    # },
-    "hc_tj_14dof": {
-        "data_paths": [str(_ARM_ONLY_DATASET_PATH)],
-        "urdf": str(_URDF_PATH),
-        "cam_names": ["head"],
-        "joint_names": tuple(_ARM_JOINT_NAMES),
-        "finger_keys": [[], []],
-        "has_grippers": False,
-        "joint_scale_shift": _arm_joint_scale_shift_from_urdf(_URDF_PATH),
-        "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
-    },
-    "dev_test": {
-        "data_paths": [
-            "/data/workspaces/RoboOrchardLab/projects/holobrain/data/arrow_dataset/grasp_red_snack",
-        ],
-        "urdf": str(_URDF_PATH),
-        "cam_names": ["head"],
-        "joint_names": tuple(
-            _ARM_JOINT_NAMES[:7] + ["R_ban"] + _ARM_JOINT_NAMES[7:] + ["L_ban"]
-        ),
-        "finger_keys": [["R_ban_Link"], ["L_ban_Link"]],
-        "has_grippers": True,
-        "joint_scale_shift": _joint_scale_shift_from_urdf(_URDF_PATH),
-        "T_base2world": _base_to_zhi_from_zero_pose(_URDF_PATH),
+        **_dataset("X1_old", [str(_DATA_DIR / "grasp_red_snack")]),
+        "pred_interval_dict": {0.5: 3, 0.85: 1, 1.0: 2},
     },
 }
 
 
 def _expand_ro_data_paths(patterns: list[str]) -> list[str]:
-    from glob import glob
-
     paths: list[str] = []
     for pattern in patterns:
         for matched in glob(pattern):
@@ -240,7 +161,7 @@ def _select_episodes(dataset, episode_indices: list[int]):
 
 
 def build_transforms(config, mode, data_config):
-    """Build hc_tj transforms with all geometry expressed in zhi_Link."""
+    """Build hc_tj transforms in the profile's robot reference frame."""
     import numpy as np
 
     from robo_orchard_lab.dataset.horizon_manipulation.transforms import (
@@ -274,9 +195,11 @@ def build_transforms(config, mode, data_config):
             dtype=np.float32,
         )
         joint_mask = ([True] * 7 + [False]) * 2
+        joint_noise_range = ([[-0.02, 0.02]] * 7 + [[0.0, 0.0]]) * 2
     else:
         loss_weights = np.asarray([arm_state_weight] * 14, dtype=np.float32)
         joint_mask = [True] * 14
+        joint_noise_range = [[-0.02, 0.02]] * 14
     add_items = {
         "type": AddItems,
         "T_base2world": data_config["T_base2world"],
@@ -296,11 +219,10 @@ def build_transforms(config, mode, data_config):
         "use_master_gripper": True,
         "use_master_joint": True,
     }
-    destination_wh = config.get("dst_wh", (392, 252))
     patch_size = config.get("patch_size", 1)
     destination_wh = tuple(
         max(patch_size, size // patch_size * patch_size)
-        for size in destination_wh
+        for size in config.get("dst_wh", (392, 252))
     )
     resize = {"type": Resize, "dst_wh": destination_wh}
     to_tensor = {"type": ToTensor}
@@ -318,10 +240,9 @@ def build_transforms(config, mode, data_config):
     }
     kinematics_config = {
         "urdf": data_config["urdf"],
-        "arm_joint_id": [list(range(5, 12)), list(range(13, 20))],
+        "arm_joint_id": data_config["arm_joint_id"],
         "arm_link_keys": [
-            [f"Link{i}_R" for i in range(1, 8)],
-            [f"Link{i}_L" for i in range(1, 8)],
+            [f"Link{i}_{side}" for i in range(1, 8)] for side in "RL"
         ],
         "finger_keys": data_config["finger_keys"],
     }
@@ -360,9 +281,7 @@ def build_transforms(config, mode, data_config):
             projection,
             {
                 "type": JointStateNoise,
-                "noise_range": ([[-0.02, 0.02]] * 7 + [[0.0, 0.0]]) * 2
-                if data_config["has_grippers"]
-                else [[-0.02, 0.02]] * 14,
+                "noise_range": joint_noise_range,
                 "add_to_pred": True,
             },
             convert_dtype,
@@ -418,56 +337,39 @@ def build_transforms(config, mode, data_config):
     raise ValueError(f"Unsupported hc_tj dataset mode: {mode}")
 
 
-@train_dataset_register()
-@validation_dataset_register()
-def build_datasets(config, dataset_names, mode, **kwargs):
-    """Build the registered hc_tj training or validation dataset.
-
-    Set config["drop_incomplete_chunks"] to True to exclude sample anchors
-    without a full future chunk. By default, episode tails are padded.
-    Set config["pred_interval_dict"] to map exclusive episode-progress
-    bounds to future strides, for example {0.1: 3, 0.3: 2}.
-    """
+def _build_datasets(config, dataset_names, mode, registry, transforms_fn):
+    """Build HcTjRODataset for each requested entry of ``registry``."""
     from robo_orchard_lab.dataset.hc_tj import HcTjRODataset
     from robo_orchard_lab.utils.build import build
     from robo_orchard_lab.utils.misc import as_sequence
 
     datasets = []
-    for dataset_name, data_config in dataset_config.items():
+    for dataset_name, data_config in registry.items():
         if dataset_name not in dataset_names:
             continue
-        if "urdf" in kwargs:
-            if Path(kwargs["urdf"]).exists():
-                logging.warning(
-                    "Warning: 'urdf' will be ignored in hc_tj dataset config. Use the registered dataset config instead."
-                )
-                urdf_path = kwargs.pop("urdf")
-                joint_scale_shift = _joint_scale_shift_from_urdf(urdf_path)
-                T_base2world = _base_to_zhi_from_zero_pose(urdf_path)
-                data_config["joint_scale_shift"] = joint_scale_shift
-                data_config["T_base2world"] = T_base2world
-                data_config["urdf"] = str(urdf_path)
-            else:
-                logging.warning(
-                    f"Warning: 'urdf' path {kwargs['urdf']} does not exist. Using the registered dataset config instead."
-                )
         paths = _expand_ro_data_paths(data_config["data_paths"])
         if not paths:
             raise FileNotFoundError(
-                "hc_tj RODataset was not found. Check {} and run "
-                "scripts/convert_hc_tj_mcap.py first.".format(
-                    data_config["data_paths"]
-                )
+                f"hc_tj RODataset was not found. Check "
+                f"{data_config['data_paths']} and run "
+                "scripts/convert_hc_tj_mcap.py first."
             )
-        transforms = build_transforms(config, mode, data_config)
+        transforms = transforms_fn(config, mode, data_config)
         dataset = HcTjRODataset(
             paths=paths,
             hist_steps=config["hist_steps"],
             pred_steps=config["pred_steps"],
             drop_incomplete_chunks=config.get("drop_incomplete_chunks", False),
-            pred_interval_dict=config.get("pred_interval_dict"),
+            pred_interval_dict=data_config.get(
+                "pred_interval_dict", config.get("pred_interval_dict")
+            ),
             joint_names=data_config["joint_names"],
             transforms=[build(item) for item in as_sequence(transforms)],
+        )
+        logging.info(
+            f"\033[32m Loaded {dataset_name} with {len(dataset)} samples, "
+            f"{dataset.num_episode} episodes, "
+            f"dataset duration {dataset.duration:.2f} hours\033[0m"
         )
         if (
             mode == "validation"
@@ -479,35 +381,49 @@ def build_datasets(config, dataset_names, mode, **kwargs):
             uuid.uuid5(uuid.NAMESPACE_DNS, dataset_name).hex[:4], 16
         )
         datasets.append(dataset)
-
-    for dataset in datasets:
-        logging.info(
-            f"\033[32m Loaded {dataset_name} with {len(dataset)} samples, \033[0m"
-            f"\033[32m {dataset.num_episode} episodes, \033[0m"
-            f"\033[32m dataset duration {dataset.duration:.2f} hours\033[0m"
-        )
     return datasets
 
 
-@processor_register()
-def build_processors(config, dataset_names):
-    """Build the hc_tj deployment processor when requested by name."""
+def _build_processors(config, dataset_names, registry, transforms_fn):
+    """Build a deployment HoloBrainProcessor per requested entry."""
     from robo_orchard_lab.models.holobrain import (
         HoloBrainProcessor,
         HoloBrainProcessorCfg,
     )
 
-    processors = {}
-    for dataset_name, data_config in dataset_config.items():
-        if dataset_name not in dataset_names:
-            continue
-        processors[dataset_name] = HoloBrainProcessor(
+    return {
+        dataset_name: HoloBrainProcessor(
             HoloBrainProcessorCfg(
                 load_image=True,
                 load_depth=config["with_depth"],
                 valid_action_step=None,
                 cam_names=data_config["cam_names"],
-                transforms=build_transforms(config, "deploy", data_config),
+                transforms=transforms_fn(config, "deploy", data_config),
             )
         )
-    return processors
+        for dataset_name, data_config in registry.items()
+        if dataset_name in dataset_names
+    }
+
+
+@train_dataset_register()
+@validation_dataset_register()
+def build_datasets(config, dataset_names, mode, **kwargs):
+    """Build the registered hc_tj training or validation dataset.
+
+    Set config["drop_incomplete_chunks"] to True to exclude sample anchors
+    without a full future chunk. By default, episode tails are padded.
+    Set config["pred_interval_dict"] to map exclusive episode-progress
+    bounds to future strides, for example {0.1: 3, 0.3: 2}.
+    """
+    return _build_datasets(
+        config, dataset_names, mode, dataset_config, build_transforms
+    )
+
+
+@processor_register()
+def build_processors(config, dataset_names, **kwargs):
+    """Build the hc_tj deployment processor when requested by name."""
+    return _build_processors(
+        config, dataset_names, dataset_config, build_transforms
+    )
