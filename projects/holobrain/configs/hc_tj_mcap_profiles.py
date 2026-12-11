@@ -17,6 +17,7 @@
 """Robot and camera topic profiles for HoloBrain recording and control."""
 
 from __future__ import annotations
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -25,30 +26,25 @@ from typing import Any
 
 import numpy as np
 
-if __package__:
-    from .hc_tj_async_core import (  # noqa: TID252
-        ARM_JOINT_NAMES,
-        CONTROL_JOINT_NAMES,
-        HAND_BINARY_JOINT_NAME,
-        HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
-        gripper_hand_command,
-        hand_command_with_binary,
-        x1_camera_to_zhi_transform,
-    )
-else:
-    from hc_tj_async_core import (
-        ARM_JOINT_NAMES,
-        CONTROL_JOINT_NAMES,
-        HAND_BINARY_JOINT_NAME,
-        HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
-        gripper_hand_command,
-        hand_command_with_binary,
-        x1_camera_to_zhi_transform,
-    )
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
+    ARM_JOINT_NAMES,
+    CONTROL_JOINT_NAMES,
+    HAND_BINARY_JOINT_NAME,
+    HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
+    gripper_hand_command,
+    hand_command_with_binary,
+    x1_camera_to_zhi_transform,
+)
 
 __all__ = [
+    "ARM_JOINT_NAMES",
     "CameraProfile",
     "DEFAULT_X1_JOINT_POSITIONS",
+    "HOLOBRAIN_JOINT_NAMES",
     "HandCommandMode",
     "LIVE_ROBOT_PROFILES",
     "RobotProfile",
@@ -64,7 +60,6 @@ _X1_WAIST_JOINTS = ("leg_1", "leg_2", "zhi")
 _X1L_WAIST_JOINTS = ("JGJ_Joint", "QGJ_Joint", "QG_Joint", "YGJ_Joint")
 _X1_SOURCE_ORDER = CONTROL_JOINT_NAMES
 _HEAD_CAMERA_INFO = "/observation/cameras/head/camera_info"
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 _ASSETS = _REPO_ROOT / "hc_assets"
 _X1_ASSET_URDF = _ASSETS / "hc_tj_description/urdf/hc_tj_robot.urdf"
 _X1_DEPLOY_URDF = _REPO_ROOT / "projects/holobrain/assets/hc_tj_robot.urdf"
@@ -159,6 +154,7 @@ class RobotProfile:
     right, left to match the two binary channels of the output. A binary hand
     joint can supply the output when the side-specific joint is absent.
     waist_joints are the measured FK inputs for poses recorded in waist_parent.
+    finger_links lists end-effector URDF links per arm, right then left.
     auxiliary_topics may coexist with the required streams and are not read.
     """
 
@@ -190,6 +186,10 @@ class RobotProfile:
     hand_command_mode: HandCommandMode = HandCommandMode.FINGERS_WITH_BINARY
     dagger_arm_velocity_rad_s: float | None = 3.0
     dagger_tracking_limit_rad: float | None = 0.30
+    finger_links: tuple[tuple[str, ...], tuple[str, ...]] = (
+        ("R_ban_Link",),
+        ("L_ban_Link",),
+    )
 
     @property
     def command_topics(self) -> tuple[str, str, str]:
@@ -303,6 +303,7 @@ X1L = replace(
     control_joints=ARM_JOINT_NAMES + _X1L_WAIST_JOINTS,
     default_joint_positions=None,
     hand_command_mode=HandCommandMode.GRIPPER_WITH_BINARY,
+    finger_links=(("TCP_Link_R",), ("TCP_Link_L",)),
 )
 
 

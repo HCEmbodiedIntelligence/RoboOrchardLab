@@ -47,6 +47,7 @@ import hashlib
 import json
 import math
 import struct
+import sys
 import tempfile
 from collections import Counter
 from contextlib import contextmanager
@@ -60,7 +61,17 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from robo_orchard_lab.dataset.datatypes import (
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from projects.holobrain.configs import (  # noqa: E402
+    hc_tj_mcap_profiles as profiles,
+)
+from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
+    parse_camera_info_msg,
+)
+from robo_orchard_lab.dataset.datatypes import (  # noqa: E402
     BatchCameraDataEncoded,
     BatchCameraDataEncodedFeature,
     BatchFrameTransform,
@@ -68,7 +79,7 @@ from robo_orchard_lab.dataset.datatypes import (
     BatchJointsStateFeature,
     Distortion,
 )
-from robo_orchard_lab.dataset.robot.packaging import (
+from robo_orchard_lab.dataset.robot.packaging import (  # noqa: E402
     DataFrame,
     DatasetPackaging,
     EpisodeData,
@@ -79,16 +90,6 @@ from robo_orchard_lab.dataset.robot.packaging import (
     RobotDescriptionFormat,
     TaskData,
 )
-
-if __package__:
-    # Also support importing scripts.convert_hc_tj_mcap from the project.
-    from . import hc_tj_mcap_profiles as profiles  # noqa: TID252
-    from .hc_tj_async_core import (  # noqa: TID252
-        parse_camera_info_msg,
-    )
-else:  # Direct invocation of scripts/convert_hc_tj_mcap.py.
-    import hc_tj_mcap_profiles as profiles
-    from hc_tj_async_core import parse_camera_info_msg
 
 __all__ = ["convert_hc_tj_mcap", "main"]
 

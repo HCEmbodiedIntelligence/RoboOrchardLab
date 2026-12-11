@@ -31,7 +31,7 @@ limitations under the License.
 
 相关文件：
 - `projects/holobrain/scripts/convert_hc_tj_mcap.py`
-- `projects/holobrain/scripts/hc_tj_mcap_profiles.py`
+- `projects/holobrain/configs/hc_tj_mcap_profiles.py`
 - `robo_orchard_lab/dataset/hc_tj/hc_tj_ro_dataset.py`
 - `projects/holobrain/configs/config_hc_tj_ro_dataset.py`
 - `projects/holobrain/configs/config_holobrain_qwen_hc_tj.py`
@@ -207,4 +207,4 @@ python scripts/export.py \
 
 1. **独立验证集**：在训练集上跑 `--eval_only` 仅能验证数据链路与拟合程度，评估泛化需单独转换未参与训练的 MCAP 并在 `config_hc_tj_ro_dataset.py` 中注册。
 2. **基础 VLM 权重**：`freeze_vlm=True` 时训练保存的 `model.safetensors` 不含冻结的 `vlm.*` 权重，离线评测与导出仍需提供本地 `QWEN_DIR`（在 `export.py` 导出目录中才会合并保存完整推理权重）。
-3. **URDF 一致性**：关节归一化参数 `joint_scale_shift`、FK 链索引和 `T_base2world`（零位 `base_link -> zhi_Link`）均由 `hc_tj_robot.urdf` 动态解析，切勿混用其他机型 URDF。
+3. **URDF 一致性**：`dataset_config` 通过 `_dataset("<机型>", data_paths)` 指定 `configs/hc_tj_mcap_profiles.py` 中的机型（现有配置均为 `X1_old`）；URDF、相机列、末端连杆、关节归一化参数 `joint_scale_shift`、FK 链索引和 `T_base2world`（零位 URDF 根 -> profile `reference_frame`）均由该 profile 统一解析，不支持额外传入 URDF。

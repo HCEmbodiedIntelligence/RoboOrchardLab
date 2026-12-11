@@ -29,6 +29,13 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS,
+    ROBOT_PROFILES,
+    X1,
+    X1_REAL,
+    HandCommandMode,
+)
 from projects.holobrain.scripts import hc_tj_async_client as client
 from projects.holobrain.scripts.hc_tj_async_core import (
     ARM_JOINT_NAMES,
@@ -42,13 +49,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     parse_camera_info_msg,
     parse_transform_stamped_extrinsics,
     project_joint_positions,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (
-    DEFAULT_X1_JOINT_POSITIONS,
-    ROBOT_PROFILES,
-    X1,
-    X1_REAL,
-    HandCommandMode,
 )
 from projects.holobrain.scripts.replay_hc_tj_async import _replay_robot_profile
 from projects.holobrain.scripts.simulate_hc_tj_async_e2e import (

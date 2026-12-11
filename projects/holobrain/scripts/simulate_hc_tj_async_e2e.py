@@ -53,6 +53,9 @@ if str(REPOSITORY_ROOT) not in sys.path:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (  # noqa: E402
+    DEFAULT_X1_JOINT_POSITIONS,
+)
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
     HcTjAsyncClientConfig,
     _post_inference,
@@ -67,9 +70,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     RIGHT_HAND_CLOSED,
     RIGHT_HAND_JOINT_NAMES,
     RIGHT_HAND_OPEN,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
-    DEFAULT_X1_JOINT_POSITIONS,
 )
 from projects.holobrain.scripts.replay_hc_tj_async import (  # noqa: E402
     _extrinsics_json,

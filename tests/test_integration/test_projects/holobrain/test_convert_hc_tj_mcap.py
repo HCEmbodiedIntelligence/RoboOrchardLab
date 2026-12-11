@@ -26,6 +26,10 @@ import pytest
 
 pytest.importorskip("rosbags")
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (
+    HOLOBRAIN_JOINT_NAMES,
+    ROBOT_PROFILES,
+)
 from projects.holobrain.scripts.convert_hc_tj_mcap import (
     MCAP_MAGIC,
     _deserialize_message,
@@ -35,10 +39,6 @@ from projects.holobrain.scripts.convert_hc_tj_mcap import (
 )
 from projects.holobrain.scripts.hc_tj_async_core import (
     hand_command_with_binary,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (
-    HOLOBRAIN_JOINT_NAMES,
-    ROBOT_PROFILES,
 )
 from projects.holobrain.scripts.replay_hc_tj_mcap_urdf import (
     FINGER_MAX_POSITION_RAD,

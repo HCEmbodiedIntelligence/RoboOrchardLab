@@ -33,6 +33,10 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (  # noqa: E402
+    X1_OLD,
+    RobotProfile,
+)
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
     HcTjAsyncClientConfig,
     _ros_node_class,
@@ -44,10 +48,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     HC_TJ_JOINT_NAMES,
     LEFT_HAND_JOINT_NAMES,
     RIGHT_HAND_JOINT_NAMES,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
-    X1_OLD,
-    RobotProfile,
 )
 
 DEFAULT_DATASET_PATH = (

@@ -28,14 +28,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS as DEFAULT_JOINT_POSITIONS,
+)
 from projects.holobrain.scripts import hc_tj_async_client as client
 from projects.holobrain.scripts.hc_tj_async_core import (
     CONTROL_JOINT_NAMES,
     TimedValue,
     hand_command,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (
-    DEFAULT_X1_JOINT_POSITIONS as DEFAULT_JOINT_POSITIONS,
 )
 
 

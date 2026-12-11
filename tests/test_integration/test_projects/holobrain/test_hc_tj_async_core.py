@@ -20,6 +20,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (
+    DEFAULT_X1_JOINT_POSITIONS,
+    X1_REAL,
+)
 from projects.holobrain.scripts.hc_tj_async_client import (
     HcTjAsyncClientConfig,
     ObservationBuffer,
@@ -48,10 +52,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     validate_action_chunk,
     validate_inference_request,
     validate_inference_response,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (
-    DEFAULT_X1_JOINT_POSITIONS,
-    X1_REAL,
 )
 
 URDF_PATH = X1_REAL.urdf

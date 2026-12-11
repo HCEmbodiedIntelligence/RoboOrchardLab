@@ -42,6 +42,13 @@ except ValueError:
     pass
 sys.path.insert(0, str(_REPOSITORY_ROOT))
 
+from projects.holobrain.configs.hc_tj_mcap_profiles import (  # noqa: E402
+    CAMERA_INFO,
+    LIVE_ROBOT_PROFILES,
+    TRANSFORM_STAMPED,
+    X1_REAL,
+    RobotProfile,
+)
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HZ,
     ARM_JOINT_NAMES,
@@ -64,13 +71,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
 from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
     ControlRelay,
     RobotControlGate,
-)
-from projects.holobrain.scripts.hc_tj_mcap_profiles import (  # noqa: E402
-    CAMERA_INFO,
-    LIVE_ROBOT_PROFILES,
-    TRANSFORM_STAMPED,
-    X1_REAL,
-    RobotProfile,
 )
 
 __all__ = [
@@ -1332,7 +1332,6 @@ class _HcTjAsyncNode:
                             return
                         elapsed = max(0.0, now - self._native_started)
                         if elapsed >= len(self._native_actions) / ACTION_HZ:
-                            self._bump_diag("tail_hold_ticks")
                             self._control_wait = (
                                 "trajectory_exhausted_hold_last"
                             )

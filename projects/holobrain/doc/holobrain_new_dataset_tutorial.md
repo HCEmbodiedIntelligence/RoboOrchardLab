@@ -37,7 +37,7 @@ MCAP 录制文件（单文件 = 单条 episode）
 新增一款机器人通常涉及以下文件（以 `<robot>` 代指，仓库参考实例为 `hc_tj`）：
 
 ```text
-projects/holobrain/scripts/hc_tj_mcap_profiles.py          # 若复用同构录制协议可在此新增 RobotProfile
+projects/holobrain/configs/hc_tj_mcap_profiles.py          # 若复用同构录制协议可在此新增 RobotProfile
 projects/holobrain/scripts/convert_<robot>_mcap.py         # 或独立 MCAP -> RODataset 转换脚本
 robo_orchard_lab/dataset/<robot>/<robot>_ro_dataset.py     # RODataset 时序读取适配器
 robo_orchard_lab/dataset/<robot>/__init__.py
