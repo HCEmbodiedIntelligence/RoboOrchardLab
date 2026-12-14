@@ -14,356 +14,340 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""Replay a converted HC-TJ RODataset through the local URDF.
+"""Replay one converted HC-TJ RODataset episode through the robot URDF.
 
-The converted ``joints`` and ``actions`` columns both use HoloBrain's 16-axis
-ordering: ``Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban``. Finger
-values are binary commands: 0 drives the URDF finger joint to its maximum
-position (1.5707 rad), while 1 drives it to its minimum position (0 rad).
+The dataset is a name registered in ``config_hc_tj_ro_dataset`` /
+``config_hc_tj_task_progress_dataset``. Robot data (URDF, waist pose, hand
+joints) comes from the configured ``hc_tj_mcap_profiles`` profile. Episode
+indices count across all expanded dataset paths, like training/validation.
+
+Hand values are closures: 0 opens and 1 closes. A ``*_ban`` URDF joint maps
+open/closed to its upper/lower limit; OmniHand URDFs use ``hand_command``.
 
 Example:
 
 .. code-block:: bash
 
-   conda run -n holobrain python \
-     projects/holobrain/scripts/replay_hc_tj_mcap_urdf.py \
-     projects/holobrain/data/arrow_dataset/hc_tj_260818_fix \
+   conda run -n holobrain python \\
+     projects/holobrain/scripts/replay_hc_tj_mcap_urdf.py hc_tj \\
      --episode-index 0 --source actions --loop
 """
 
 from __future__ import annotations
 import argparse
-import bisect
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable
 
 import numpy as np
 
+_CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+if str(_CONFIG_DIR) not in sys.path:
+    sys.path.insert(0, str(_CONFIG_DIR))
+
+# Importing hc_tj_mcap_profiles puts the repository root on sys.path.
+from hc_tj_mcap_profiles import (  # noqa: E402
+    ARM_JOINT_NAMES,
+    ROBOT_PROFILES,
+    RobotProfile,
+)
+
+from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
+    hand_command,
+)
+
 __all__ = ["main"]
 
-RIGHT_ARM_JOINT_NAMES = tuple(f"Joint{index}_R" for index in range(1, 8))
-LEFT_ARM_JOINT_NAMES = tuple(f"Joint{index}_L" for index in range(1, 8))
-HOLOBRAIN_JOINT_NAMES = (
-    RIGHT_ARM_JOINT_NAMES + ("R_ban",) + LEFT_ARM_JOINT_NAMES + ("L_ban",)
-)
-FINGER_INDICES = (7, 15)
-FINGER_JOINT_NAMES = ("R_ban", "L_ban")
-FINGER_MIN_POSITION_RAD = 0.0
-FINGER_MAX_POSITION_RAD = 1.5707
-TORSO_JOINT_CONFIG = {
-    "leg_1": 0.0884089146881689,
-    "leg_2": 0.18213798336727732,
-    "zhi": 0.7343025305957696,
-}
-REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_DATASET_PATH = (
-    REPOSITORY_ROOT / "projects/holobrain/data/arrow_dataset/hc_tj_260818_fix"
-)
-DEFAULT_URDF_PATH = (
-    REPOSITORY_ROOT / "hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf"
-)
+DEFAULT_DATASET = "hc_tj"
+COLUMNS = ("actions", "joints")
 
 
 @dataclass(frozen=True, slots=True)
-class JointSample:
-    """One 16-axis arm-and-gripper sample from a converted Arrow row."""
+class JointStream:
+    """Time-sorted joint positions of one column in one episode."""
 
-    timestamp_ns: int
-    position: np.ndarray
+    timestamps_ns: np.ndarray  # (N,) int64
+    positions: np.ndarray  # (N, J) float64
+
+    def nearest(self, timestamp_ns: int) -> np.ndarray:
+        """Return the position closest in time; ties pick the earlier."""
+        times = self.timestamps_ns
+        index = int(np.searchsorted(times, timestamp_ns))
+        if index == len(times) or (
+            index > 0
+            and timestamp_ns - times[index - 1] <= times[index] - timestamp_ns
+        ):
+            index -= 1
+        return self.positions[index]
+
+    @property
+    def duration_ns(self) -> int:
+        return int(self.timestamps_ns[-1] - self.timestamps_ns[0])
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSpec:
+    """Dataset paths plus the robot profile and joints used to replay."""
+
+    paths: list[str]
+    profile: RobotProfile
+    joint_names: tuple[str, ...]
 
 
 def main() -> None:
-    """Parse arguments, validate one dataset episode, and render its replay."""
+    """Load one episode, print its summary, and render the replay."""
     args = _parse_args()
-    dataset_path = _resolve_dataset_path(args.dataset)
-    actions, joints, episode_count = _load_joint_samples(
-        dataset_path, args.episode_index
-    )
-    _print_summary(
-        dataset_path,
-        actions,
-        joints,
-        episode_index=args.episode_index,
-        episode_count=episode_count,
-    )
-    if args.no_gui:
-        return
-    _replay(
-        actions if args.source == "actions" else joints,
-        urdf_path=args.urdf,
-        playback_rate=args.playback_rate,
-        loop=args.loop,
-        source=args.source,
-    )
+    spec = _resolve_dataset(args.dataset)
+    path, local_index, count, streams = _load_episode(spec, args.episode_index)
+    _print_summary(spec, path, local_index, count, args, streams)
+    if not args.no_gui:
+        _replay(spec, streams[args.source], args)
 
 
 def _parse_args() -> argparse.Namespace:
-    """Return CLI arguments for one converted-dataset replay session."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "dataset",
-        type=Path,
         nargs="?",
-        default=DEFAULT_DATASET_PATH,
-        help=f"Converted HC-TJ RODataset (default: {DEFAULT_DATASET_PATH}).",
+        default=DEFAULT_DATASET,
+        help=f"Registered hc_tj dataset name (default: {DEFAULT_DATASET}).",
     )
     parser.add_argument(
         "--episode-index",
         type=int,
         default=0,
-        help="Episode metadata index to replay (default: 0).",
+        help="Episode index across all dataset paths (default: 0).",
     )
     parser.add_argument(
-        "--urdf",
-        type=Path,
-        default=DEFAULT_URDF_PATH,
-        help=f"HC-TJ URDF path (default: {DEFAULT_URDF_PATH}).",
+        "--source",
+        choices=COLUMNS,
+        default="actions",
+        help="Column that drives the robot (default: actions).",
     )
     parser.add_argument(
         "--playback-rate",
         type=float,
         default=1.0,
-        help="Replay speed multiplier; must be positive (default: 1.0).",
+        help="Replay speed multiplier (default: 1.0).",
     )
     parser.add_argument(
-        "--loop",
-        action="store_true",
-        help=(
-            "Replay repeatedly until the viewer is closed or Ctrl+C is "
-            "pressed."
-        ),
-    )
-    parser.add_argument(
-        "--source",
-        choices=("actions", "joints"),
-        default="actions",
-        help="Arrow column used to drive the robot (default: actions).",
+        "--loop", action="store_true", help="Replay until the viewer closes."
     )
     parser.add_argument(
         "--no-gui",
         action="store_true",
-        help="Only load, validate, and summarize the selected episode.",
+        help="Only load, validate, and summarize the episode.",
     )
     args = parser.parse_args()
     if args.episode_index < 0:
         parser.error("--episode-index must be non-negative")
     if args.playback_rate <= 0:
         parser.error("--playback-rate must be positive")
-    if not args.urdf.is_file():
-        parser.error(f"URDF does not exist: {args.urdf}")
     return args
 
 
-def _resolve_dataset_path(path: Path) -> Path:
-    """Resolve a converted RODataset directory and validate its core files."""
-    path = path.expanduser().resolve()
-    if not path.is_dir():
-        raise FileNotFoundError(f"RODataset directory does not exist: {path}")
-    missing = [
-        name
-        for name in ("state.json", "dataset_info.json")
-        if not (path / name).is_file()
-    ]
-    if missing:
+def _resolve_dataset(dataset: str) -> DatasetSpec:
+    """Resolve a registered config name into paths, profile, and joints."""
+    # Config modules need torch/pytorch_kinematics, so import them lazily.
+    import config_hc_tj_ro_dataset as ro_config
+    import config_hc_tj_task_progress_dataset as progress_config
+
+    registry = {**ro_config.dataset_config, **progress_config.dataset_config}
+    if dataset not in registry:
         raise ValueError(
-            f"{path} is not a converted RODataset; missing files: {missing}"
+            f"Unknown dataset {dataset!r}; available: {sorted(registry)}"
         )
-    return path
-
-
-def _load_joint_samples(
-    dataset_path: Path, episode_index: int
-) -> tuple[list[JointSample], list[JointSample], int]:
-    """Load ``actions`` and ``joints`` from one episode of a RODataset."""
-    try:
-        from robo_orchard_lab.dataset.robot import RODataset
-        from robo_orchard_lab.dataset.robot.db_orm import Episode
-    except ImportError as error:
-        raise RuntimeError(
-            "RoboOrchard dataset dependencies are required; run this script "
-            "in the holobrain conda environment"
-        ) from error
-
-    dataset = RODataset(str(dataset_path))
-    episodes = list(dataset.iterate_meta(Episode))
-    episode = next(
-        (item for item in episodes if item.index == episode_index), None
+    entry = registry[dataset]
+    paths = ro_config._expand_ro_data_paths(entry["data_paths"])
+    if not paths:
+        raise FileNotFoundError(f"No RODataset under {entry['data_paths']}")
+    return DatasetSpec(
+        paths,
+        ROBOT_PROFILES[entry["robot_type"]],
+        tuple(entry["joint_names"]),
     )
-    if episode is None:
-        available = [item.index for item in episodes]
+
+
+def _load_episode(
+    spec: DatasetSpec, episode_index: int
+) -> tuple[str, int, int, dict[str, JointStream]]:
+    """Return path, local index, episode count, and streams of one episode.
+
+    Episodes are numbered in path order and metadata order, matching
+    ``HcTjRODataset`` and ``validation_episode_indices``.
+    """
+    from robo_orchard_lab.dataset.robot import RODataset
+    from robo_orchard_lab.dataset.robot.db_orm import Episode
+
+    episodes = []
+    for path in spec.paths:
+        dataset = RODataset(path)
+        episodes += [
+            (path, dataset, ep) for ep in dataset.iterate_meta(Episode)
+        ]
+    if episode_index >= len(episodes):
         raise ValueError(
-            f"Episode index {episode_index} is unavailable; available "
-            "indices: "
-            f"{available}"
+            f"Episode index {episode_index} is outside [0, {len(episodes)})"
         )
+    path, dataset, episode = episodes[episode_index]
     begin = episode.dataset_begin_index
     end = begin + episode.frame_num
     if begin < 0 or episode.frame_num <= 0 or end > len(dataset):
         raise ValueError(
-            f"Episode {episode_index} has invalid frame range "
-            f"[{begin}, {end}) "
-            f"for dataset length {len(dataset)}"
+            f"{path}: invalid episode frame range [{begin}, {end})"
         )
-
-    actions: list[JointSample] = []
-    joints: list[JointSample] = []
-    for row_index in range(begin, end):
-        row = dataset[row_index]
-        if row["episode_index"] != episode_index:
-            raise ValueError(
-                f"Dataset row {row_index} belongs to episode "
-                f"{row['episode_index']}, expected {episode_index}"
-            )
-        actions.append(_to_joint_sample(row["actions"], "actions", row_index))
-        joints.append(_to_joint_sample(row["joints"], "joints", row_index))
-    actions.sort(key=lambda sample: sample.timestamp_ns)
-    joints.sort(key=lambda sample: sample.timestamp_ns)
-    return actions, joints, len(episodes)
+    rows = dataset.select_columns(list(COLUMNS))[begin:end]
+    if set(rows["episode_index"]) != {episode.index}:
+        raise ValueError(f"{path}: rows [{begin}, {end}) mix episodes")
+    streams = {
+        column: _to_stream(rows[column], spec.joint_names, column)
+        for column in COLUMNS
+    }
+    return path, episode.index, len(episodes), streams
 
 
-def _to_joint_sample(state: Any, column: str, row_index: int) -> JointSample:
-    """Validate and decode one 16-axis ``BatchJointsState`` value."""
-    names = tuple(state.names)
-    if names != HOLOBRAIN_JOINT_NAMES:
+def _to_stream(
+    states: list[Any], joint_names: tuple[str, ...], column: str
+) -> JointStream:
+    """Select ``joint_names`` by name from 1-row ``BatchJointsState`` rows."""
+    names = list(states[0].names)
+    missing = set(joint_names) - set(names)
+    if missing or any(list(state.names) != names for state in states):
         raise ValueError(
-            f"Row {row_index} {column} joint order mismatch: expected "
-            f"{list(HOLOBRAIN_JOINT_NAMES)}, got {list(names)}"
+            f"{column} joint names {names} are inconsistent or miss "
+            f"{sorted(missing)}"
         )
-    position = np.asarray(state.position, dtype=np.float64)
-    if position.shape != (1, len(HOLOBRAIN_JOINT_NAMES)) or not np.all(
-        np.isfinite(position)
-    ):
-        raise ValueError(
-            f"Row {row_index} {column} position must have shape "
-            f"(1, {len(HOLOBRAIN_JOINT_NAMES)}) with finite values"
-        )
-    finger_values = position[0, list(FINGER_INDICES)]
-    if not np.all(np.isin(finger_values, (0.0, 1.0))):
-        raise ValueError(
-            f"Row {row_index} {column} finger values must be binary, got "
-            f"{finger_values.tolist()}"
-        )
-    if len(state.timestamps) != 1 or int(state.timestamps[0]) <= 0:
-        raise ValueError(
-            f"Row {row_index} {column} must contain one positive timestamp"
-        )
-    return JointSample(int(state.timestamps[0]), position[0].copy())
+    columns = [names.index(name) for name in joint_names]
+    positions = np.stack(
+        [np.asarray(state.position, dtype=np.float64)[0] for state in states]
+    )[:, columns]
+    timestamps = np.asarray(
+        [int(state.timestamps[0]) for state in states], dtype=np.int64
+    )
+    if not np.all(np.isfinite(positions)) or np.any(timestamps <= 0):
+        raise ValueError(f"{column} has non-finite values or bad timestamps")
+    order = np.argsort(timestamps, kind="stable")
+    return JointStream(timestamps[order], positions[order])
 
 
 def _print_summary(
-    dataset_path: Path,
-    actions: Sequence[JointSample],
-    joints: Sequence[JointSample],
-    *,
-    episode_index: int,
-    episode_count: int,
+    spec: DatasetSpec,
+    path: str,
+    local_index: int,
+    count: int,
+    args: argparse.Namespace,
+    streams: dict[str, JointStream],
 ) -> None:
-    """Print the selected episode range and initial action/state difference."""
-    joint_at_start = _nearest_sample(joints, actions[0].timestamp_ns)
-    first_error = actions[0].position - joint_at_start.position
-    duration_s = (actions[-1].timestamp_ns - actions[0].timestamp_ns) / 1e9
-    print(f"RODataset: {dataset_path}")
-    print(f"episode: {episode_index} of {episode_count}")
-    print(f"actions samples: {len(actions)}")
-    print(f"joints samples: {len(joints)}")
-    print(f"actions duration: {duration_s:.3f} s")
-    print(f"initial max |actions - joints|: {np.max(np.abs(first_error)):.4f}")
-    print(
-        "initial fingers (R_ban, L_ban):",
-        tuple(actions[0].position[index] for index in FINGER_INDICES),
+    actions, joints = streams["actions"], streams["joints"]
+    first_error = actions.positions[0] - joints.nearest(
+        actions.timestamps_ns[0]
     )
-    print("joint order:", ", ".join(HOLOBRAIN_JOINT_NAMES))
+    print(f"dataset: {args.dataset}")
+    print(f"RODataset: {path} (local episode {local_index})")
+    print(f"robot profile: {spec.profile.name}")
+    print(f"URDF: {spec.profile.urdf}")
+    print(f"episode: {args.episode_index} of {count}")
+    print(f"actions samples: {len(actions.timestamps_ns)}")
+    print(f"joints samples: {len(joints.timestamps_ns)}")
+    print(f"actions duration: {actions.duration_ns / 1e9:.3f} s")
+    print(f"initial max |actions - joints|: {np.abs(first_error).max():.4f}")
+    print("joint order:", ", ".join(spec.joint_names))
 
 
-def _nearest_sample(
-    samples: Sequence[JointSample], timestamp_ns: int
-) -> JointSample:
-    """Return the sample nearest to a target timestamp."""
-    timestamps = [sample.timestamp_ns for sample in samples]
-    index = bisect.bisect_left(timestamps, timestamp_ns)
-    if index == 0:
-        return samples[0]
-    if index == len(samples):
-        return samples[-1]
-    before, after = samples[index - 1], samples[index]
-    return (
-        before
-        if timestamp_ns - before.timestamp_ns
-        <= after.timestamp_ns - timestamp_ns
-        else after
-    )
+def _urdf_config_fn(
+    robot: Any, profile: RobotProfile, joint_names: tuple[str, ...]
+) -> Callable[[np.ndarray], dict[str, float]]:
+    """Build a mapper from one dataset row to a URDF joint configuration.
+
+    Non-arm control joints (the waist) stay at the profile default pose;
+    without defaults they keep the URDF zero configuration.
+    """
+    actuated = set(robot.actuated_joint_names)
+    fixed = {}
+    if profile.default_joint_positions is not None:
+        fixed = {
+            name: position
+            for name, position in zip(
+                profile.control_joints,
+                profile.default_joint_positions,
+                strict=True,
+            )
+            if name not in ARM_JOINT_NAMES
+        }
+    arms = [name for name in joint_names if name in ARM_JOINT_NAMES]
+    missing = (set(arms) | fixed.keys()) - actuated
+    if missing:
+        raise ValueError(f"URDF is missing replay joints: {sorted(missing)}")
+    hands = [
+        (side, name)
+        for side, name in (
+            ("right", profile.right_hand_joint),
+            ("left", profile.left_hand_joint),
+        )
+        if name in joint_names
+    ]
+    for side, name in hands:
+        if name not in actuated and not (
+            set(hand_command(side, 0.0)[0]) <= actuated
+        ):
+            print(f"warning: URDF has no {side} hand joints; not shown")
+
+    def hand_config(side: str, name: str, closure: float) -> dict:
+        if name in actuated:
+            limit = robot.joint_map[name].limit
+            return {name: limit.lower if closure >= 0.5 else limit.upper}
+        names, positions = hand_command(side, closure)
+        pairs = zip(names, positions, strict=True)
+        return {n: float(p) for n, p in pairs if n in actuated}
+
+    def to_config(position: np.ndarray) -> dict[str, float]:
+        values = dict(zip(joint_names, position.tolist(), strict=True))
+        config = {**fixed, **{name: values[name] for name in arms}}
+        for side, name in hands:
+            config.update(hand_config(side, name, values[name]))
+        return config
+
+    return to_config
 
 
 def _replay(
-    samples: Sequence[JointSample],
-    *,
-    urdf_path: Path,
-    playback_rate: float,
-    loop: bool,
-    source: str,
+    spec: DatasetSpec,
+    stream: JointStream,
+    args: argparse.Namespace,
 ) -> None:
-    """Render one selected Arrow column in the HC-TJ URDF viewer."""
-    try:
-        from yourdfpy import URDF
-    except ImportError as error:
-        raise RuntimeError(
-            "yourdfpy is required; run this script in the holobrain conda "
-            "environment"
-        ) from error
+    """Render ``stream`` in the yourdfpy viewer at the requested rate."""
+    from yourdfpy import URDF
 
-    robot = URDF.load(str(urdf_path), build_scene_graph=True)
-    _validate_urdf_joints(robot.actuated_joint_names)
-    start_ns = samples[0].timestamp_ns
-    duration_ns = max(samples[-1].timestamp_ns - start_ns, 1)
+    robot = URDF.load(str(spec.profile.urdf), build_scene_graph=True)
+    to_config = _urdf_config_fn(robot, spec.profile, spec.joint_names)
+    start_ns = int(stream.timestamps_ns[0])
+    duration_ns = max(stream.duration_ns, 1)
     wall_start = time.monotonic()
-    print(f"Opening HC-TJ viewer driven by '{source}'; close it to exit.")
+    print(f"Opening viewer driven by '{args.source}'; close it to exit.")
 
     def update_scene(_: Any) -> None:
-        """Advance the selected stream from elapsed viewer time."""
-        elapsed_ns = int((time.monotonic() - wall_start) * playback_rate * 1e9)
-        elapsed_ns = (
-            elapsed_ns % duration_ns if loop else min(elapsed_ns, duration_ns)
+        elapsed = int(
+            (time.monotonic() - wall_start) * args.playback_rate * 1e9
         )
-        sample = _nearest_sample(samples, start_ns + elapsed_ns)
-        robot.update_cfg(_source_joint_config(sample))
+        elapsed = (
+            elapsed % duration_ns if args.loop else min(elapsed, duration_ns)
+        )
+        robot.update_cfg(to_config(stream.nearest(start_ns + elapsed)))
 
     try:
         robot.show(callback=update_scene)
     except ModuleNotFoundError as error:
         if error.name == "pyglet":
             raise RuntimeError(
-                "yourdfpy rendering needs pyglet. Install it with "
+                "yourdfpy rendering needs pyglet: "
                 "`conda run -n holobrain pip install 'pyglet<2'`."
             ) from error
         raise
-
-
-def _source_joint_config(sample: JointSample) -> dict[str, float]:
-    """Map arm positions and binary finger commands to HC-TJ URDF values.
-
-    The stored command convention is inverted relative to the URDF joint
-    coordinate: ``0`` maps to the upper limit and ``1`` maps to the lower
-    limit for both ``R_ban`` and ``L_ban``.
-    """
-    config = dict(zip(HOLOBRAIN_JOINT_NAMES, sample.position, strict=True))
-    for joint_name in FINGER_JOINT_NAMES:
-        config[joint_name] = (
-            FINGER_MAX_POSITION_RAD
-            if config[joint_name] == 0.0
-            else FINGER_MIN_POSITION_RAD
-        )
-    config.update(TORSO_JOINT_CONFIG)
-    return config
-
-
-def _validate_urdf_joints(actuated_joint_names: Iterable[str]) -> None:
-    """Ensure all replayed arm, gripper, and fixed torso joints exist."""
-    expected = set(HOLOBRAIN_JOINT_NAMES) | set(TORSO_JOINT_CONFIG)
-    missing = expected - set(actuated_joint_names)
-    if missing:
-        raise ValueError(f"URDF is missing replay joints: {sorted(missing)}")
 
 
 if __name__ == "__main__":
