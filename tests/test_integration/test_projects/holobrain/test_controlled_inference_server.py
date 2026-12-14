@@ -67,16 +67,33 @@ class ControlledInferenceServerTest(unittest.TestCase):
         snapshot = self.robot.snapshot()
         self.server.request = types.SimpleNamespace(
             headers={"Authorization": "Bearer test-control-token"},
+            method="POST",
             get_json=lambda **_: snapshot,
         )
         receipt = self.server.hc_tj_control_update()
         self.assertTrue(receipt["allowed"])
         self.assertEqual(receipt["window_id"], snapshot["window_id"])
 
-    def test_legacy_routes_cannot_bypass_protected_service(self):
+    def test_open_route_cannot_bypass_protected_service(self):
         self.server.request = object()
-        self.assertEqual(self.server.model_infer()[1], 409)
         self.assertEqual(self.server.hc_tj_async_model_infer()[1], 409)
+
+    def test_control_routes_require_controlled_mode(self):
+        self.server._require_control = False
+        self.server.request = object()
+        self.assertEqual(self.server.hc_tj_control_update()[1], 409)
+        self.assertEqual(self.server.hc_tj_controlled_model_infer()[1], 409)
+
+    def test_control_get_reports_counters(self):
+        self.server.request = types.SimpleNamespace(
+            headers={"Authorization": "Bearer test-control-token"},
+            method="GET",
+        )
+        counters = self.server.hc_tj_control_update()
+        self.assertEqual(
+            set(counters),
+            {"server_instance", "inference_submitted", "inference_dropped"},
+        )
 
     def test_inference_authentication_precedes_decoding(self):
         decoder = Mock()

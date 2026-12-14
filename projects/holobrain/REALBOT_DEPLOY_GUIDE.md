@@ -72,10 +72,11 @@ cd projects/holobrain
 python3 scripts/inference_server.py \
     --model_dir "/your/model_dir" \
     --port 2000 \
-    --server_name holobrain \
-    --num_joints 7 \
-    --valid_action_step 64
+    --server_name holobrain
 ```
+
+> [!WARNING]
+> `inference_server.py` now serves only the HC-TJ 16-axis protocol (`/<server_name>/hc_tj_async/v1`, and `/v2` with `--require_control`). The legacy tri-camera `/<server_name>` endpoint and its `--num_joints`, `--valid_action_step`, and `--input_profile` options were removed; a client that still posts the tri-camera schema needs a separate adapter.
 
 > [!TIP]
 > The `model_dir` should point to an exported model directory (see [Export Model](README.md#5-export-model-and-processors-and-pipeline) in the main README). You can also use a HuggingFace model path directly (e.g., `hf://HorizonRobotics/HoloBrain_v0.0_Qwen`).

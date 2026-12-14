@@ -37,7 +37,7 @@ Example:
    # Inference server
    python projects/holobrain/scripts/inference_server.py \\
      --model_dir /path/to/export/model \\
-     --inference_prefix hc_tj --input_profile hc_tj
+     --inference_prefix hc_tj
 
    # Simulated robot + real client (needs a sourced ROS 2 environment)
    python projects/holobrain/scripts/simulate_hc_tj_async_e2e.py hc_tj \\

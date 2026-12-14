@@ -14,7 +14,7 @@ python scripts/inference_server.py \
 ```
 
 > [!NOTE]
-> Grad-CAM 由 `/<server_name>/hc_tj_async/v1`（及受控 `/v2`）端点原生支持，无需传 `--input_profile hc_tj`（该参数仅作用于旧版 14 轴 `/<server_name>` 端点）。
+> Grad-CAM 由 `/<server_name>/hc_tj_async/v1`（及受控 `/v2`）端点原生支持，无需额外启动参数。
 
 ## 2. 离线样本评估并保存热力图
 

@@ -103,9 +103,8 @@ def _load_script_module(inference_prefix: str = "inference"):
             inference_prefix=inference_prefix,
             port=2000,
             server_name="holobrain",
-            num_joints=7,
-            valid_action_step=64,
-            input_profile="tri_camera_dual_arm",
+            require_control=False,
+            control_token="",
         )
     )
 
@@ -275,14 +274,26 @@ class InferenceServerScriptTest(unittest.TestCase):
         self.assertEqual(payload["error_type"], "protocol")
         self.assertIn("missing required fields", payload["error"])
 
-    def test_legacy_infer_response_format_is_unchanged(self):
+    def test_rejects_non_canonical_integer_fields(self):
         module = _load_script_module()
-        with patch.object(module, "decode_request", return_value=object()):
-            response = module.infer({})
-        self.assertEqual(
-            set(response),
-            {"left_arm_actions", "right_arm_actions", "action_horizon"},
+        request_data = self._valid_async_request()
+        request_data["remaining_actions"] = self._npy(
+            np.zeros((3, 16), dtype=np.float32)
         )
+        request_data["delay_horizon"] = "01"
+        with self.assertRaisesRegex(ValueError, "delay_horizon"):
+            module._decode_hc_tj_async_request(request_data)
+
+        request_data = self._valid_async_request()
+        request_data["grad_cam_joint"] = "3"
+        with self.assertRaisesRegex(ValueError, "require grad_cam=true"):
+            module._infer_hc_tj_async(request_data)
+
+        request_data = self._valid_async_request()
+        request_data["grad_cam"] = "true"
+        request_data["grad_cam_step"] = "64"
+        with self.assertRaisesRegex(ValueError, r"grad_cam_step must be in"):
+            module._infer_hc_tj_async(request_data)
 
 
 if __name__ == "__main__":

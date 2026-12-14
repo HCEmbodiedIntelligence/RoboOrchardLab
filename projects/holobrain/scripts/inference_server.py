@@ -14,10 +14,41 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
+"""HoloBrain HTTP server for the HC-TJ native 30 Hz, 16-axis protocol.
+
+Routes (all under ``/<server_name>``):
+
+* ``POST hc_tj_async/v1``: open inference; disabled with ``require_control``.
+* ``GET|POST hc_tj_control/v1``: authenticated control heartbeat/counters.
+* ``POST hc_tj_async/v2``: authenticated inference whose result carries
+  ``actions_allowed`` from the control gate.
+
+Routes that do not match the ``require_control`` mode answer HTTP 409.
+
+Example:
+
+.. code-block:: bash
+
+   # Open mode: serve POST /holobrain/hc_tj_async/v1
+   python projects/holobrain/scripts/inference_server.py \\
+     --model_dir /path/to/export/model --inference_prefix hc_tj --port 2000
+
+   # Controlled mode: serve control/v1 + async/v2 with a bearer token
+   # (16+ characters; falls back to HC_TJ_CONTROL_TOKEN when omitted)
+   python projects/holobrain/scripts/inference_server.py \\
+     --model_dir /path/to/export/model --inference_prefix hc_tj \\
+     --require_control true --control_token "${HC_TJ_CONTROL_TOKEN}"
+
+   # Minimal v1 request (.npy uploads; see _REQUIRED_FIELDS)
+   curl -X POST http://127.0.0.1:2000/holobrain/hc_tj_async/v1 \\
+     -F head_color=@color.npy -F head_depth=@depth.npy \\
+     -F head_intrinsic=@intrinsic.npy -F zhi_to_eye=@zhi_to_eye.npy \\
+     -F current_state=@state.npy -F joint_names='[...16 names...]' \\
+     -F instruction="pick the block"
+"""
 
 import argparse
 import json
-import logging
 import os
 import secrets
 import sys
@@ -25,7 +56,7 @@ import time
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Callable
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 try:
@@ -36,7 +67,7 @@ sys.path.insert(0, str(_REPOSITORY_ROOT))
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-from flask import Flask, Response, jsonify, request  # noqa: E402
+from flask import Flask, jsonify, request  # noqa: E402
 from gevent.pywsgi import WSGIServer  # noqa: E402
 from robo_orchard_core.utils.cli import (  # noqa: E402
     SettingConfig,
@@ -61,19 +92,24 @@ from robo_orchard_lab.models.holobrain.pipeline import (  # noqa: E402
 )
 from robo_orchard_lab.models.holobrain.processor import (  # noqa: E402
     MultiArmManipulationInput,
-    MultiArmManipulationOutput,
 )
 
 logger = LoggerManager().get_child(__name__)
 
-CONTROL_HZ = 100  # Hz for realbot control
-TRAINING_HZ = 30  # Hz for training
-INTERPOLATION = CONTROL_HZ / TRAINING_HZ
-TRI_CAMERA_PROFILE = "tri_camera_dual_arm"
-HC_TJ_PROFILE = "hc_tj"
+_REQUIRED_FIELDS = (
+    "head_color",
+    "head_depth",
+    "head_intrinsic",
+    "zhi_to_eye",
+    "current_state",
+    "joint_names",
+    "instruction",
+)
 
 
 class Config(SettingConfig):
+    """Serve a HoloBrain pipeline over the HC-TJ asynchronous protocol."""
+
     model_dir: str = "models"
     """The directory of the model, including the model_config,
     ckpt and pipeline, you could get it from the scripts/export.py script."""
@@ -83,30 +119,18 @@ class Config(SettingConfig):
     """The port of the server."""
     server_name: str = "holobrain"
     """The name of the server."""
-    num_joints: int = 7
-    """The number of joints."""
-    valid_action_step: int = 64
-    """The number of valid action steps."""
-    input_profile: str = TRI_CAMERA_PROFILE
-    """Request schema: ``tri_camera_dual_arm`` or hc_tj-specific ``hc_tj``."""
     require_control: bool = False
     """Fence actions with ownership; use authenticated v2 inference only."""
     control_token: str = ""
     """Control bearer token; defaults to HC_TJ_CONTROL_TOKEN environment."""
 
 
-parser = argparse.ArgumentParser(description=Config.__doc__)
-try:
-    args: Config = pydantic_from_argparse(Config, parser)
-except SystemExit as e:
-    # Handle the case where the script is run with --help
-    if e.code == 2:
-        parser.print_help()
-    exit(0)
-
-_require_control = getattr(args, "require_control", False)
+args: Config = pydantic_from_argparse(
+    Config, argparse.ArgumentParser(description=Config.__doc__)
+)
+_require_control = args.require_control
 _control_token = (
-    getattr(args, "control_token", "")
+    args.control_token
     or os.environ.get("HC_TJ_CONTROL_TOKEN")
     or os.environ.get("HC_TJ_GATEWAY_TOKEN", "")
 )
@@ -132,70 +156,58 @@ if _require_control:
     app.config["MAX_CONTENT_LENGTH"] = 32_000_000
 
 
-def _load_npy(request_data: dict[str, Any], name: str, dtype) -> np.ndarray:
-    """Load one multipart ``.npy`` field with an explicit dtype."""
-    return np.load(BytesIO(request_data[name].read())).astype(dtype)
-
-
-def _load_npy_wire(request_data: dict[str, Any], name: str) -> np.ndarray:
-    """Load one v1 wire array without dtype coercion or pickle support."""
+def _load_npy(request_data: dict[str, Any], name: str) -> np.ndarray:
+    """Load one wire array without dtype coercion or pickle support."""
     try:
         return np.load(BytesIO(request_data[name].read()), allow_pickle=False)
     except (KeyError, TypeError, ValueError) as error:
         raise ProtocolError(f"{name} must be a valid .npy upload") from error
 
 
+def _form_int(request_data: dict[str, Any], name: str) -> int | None:
+    """Parse an optional form field that must be a canonical integer."""
+    raw = request_data.get(name)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = None
+    if value is None or str(value) != str(raw):
+        raise ProtocolError(f"{name} must be an integer")
+    return value
+
+
 def _decode_hc_tj_async_request(
     request_data: dict[str, Any],
 ) -> MultiArmManipulationInput:
     """Decode the strict model-native 16-axis HC-TJ v1 protocol."""
-    required = (
-        "head_color",
-        "head_depth",
-        "head_intrinsic",
-        "zhi_to_eye",
-        "current_state",
-        "joint_names",
-        "instruction",
-    )
-    missing = [name for name in required if name not in request_data]
+    missing = [name for name in _REQUIRED_FIELDS if name not in request_data]
     if missing:
         raise ProtocolError(f"missing required fields: {missing}")
     try:
         joint_names = json.loads(request_data["joint_names"])
-    except (TypeError, json.JSONDecodeError) as error:
-        raise ProtocolError(
-            "joint_names must be a JSON string array"
-        ) from error
-    if not isinstance(joint_names, list) or not all(
-        isinstance(name, str) for name in joint_names
-    ):
+    except (TypeError, json.JSONDecodeError):
+        joint_names = None
+    if not isinstance(joint_names, list):
         raise ProtocolError("joint_names must be a JSON string array")
 
-    remaining = (
-        _load_npy_wire(request_data, "remaining_actions")
-        if "remaining_actions" in request_data
-        else None
-    )
-    raw_delay = request_data.get("delay_horizon")
-    try:
-        delay_horizon = int(raw_delay) if raw_delay is not None else None
-    except (TypeError, ValueError) as error:
-        raise ProtocolError("delay_horizon must be an integer") from error
-    if raw_delay is not None and str(delay_horizon) != str(raw_delay):
-        raise ProtocolError("delay_horizon must be an integer")
-
     validated = validate_inference_request(
-        head_color=_load_npy_wire(request_data, "head_color"),
-        head_depth=_load_npy_wire(request_data, "head_depth"),
-        head_intrinsic_mat=_load_npy_wire(request_data, "head_intrinsic"),
-        zhi_to_eye_mat=_load_npy_wire(request_data, "zhi_to_eye"),
-        current_state=_load_npy_wire(request_data, "current_state"),
+        head_color=_load_npy(request_data, "head_color"),
+        head_depth=_load_npy(request_data, "head_depth"),
+        head_intrinsic_mat=_load_npy(request_data, "head_intrinsic"),
+        zhi_to_eye_mat=_load_npy(request_data, "zhi_to_eye"),
+        current_state=_load_npy(request_data, "current_state"),
         joint_names=joint_names,
         instruction=request_data["instruction"],
-        remaining_actions=remaining,
-        delay_horizon=delay_horizon,
+        remaining_actions=(
+            _load_npy(request_data, "remaining_actions")
+            if "remaining_actions" in request_data
+            else None
+        ),
+        delay_horizon=_form_int(request_data, "delay_horizon"),
     )
+    remaining = validated.remaining_actions
     return MultiArmManipulationInput(
         image={"head": [validated.head_color]},
         depth={"head": [validated.head_depth]},
@@ -203,23 +215,16 @@ def _decode_hc_tj_async_request(
         intrinsic={"head": validated.head_intrinsic_mat},
         t_world2cam={"head": validated.zhi_to_eye_mat},
         instruction=validated.instruction,
-        remaining_actions=(
-            validated.remaining_actions[None]
-            if validated.remaining_actions is not None
-            else None
-        ),
+        remaining_actions=remaining[None] if remaining is not None else None,
         delay_horizon=validated.delay_horizon,
     )
 
 
 def _pipeline_has_rtc() -> bool:
     """Return whether the loaded decoder owns the RTC plugin."""
-    model = pipeline.model
-    if hasattr(model, "module"):
-        model = model.module
+    model = getattr(pipeline.model, "module", pipeline.model)
     decoder = getattr(model, "decoder", None)
-    plugin = getattr(decoder, "async_inference_plugin", None)
-    plugin_type = type(plugin)
+    plugin_type = type(getattr(decoder, "async_inference_plugin", None))
     return (
         plugin_type.__name__ == "RTCInferencePlugin"
         and plugin_type.__module__
@@ -229,9 +234,8 @@ def _pipeline_has_rtc() -> bool:
 
 def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
     """Run one serialized HC-TJ inference and return native 30 Hz actions."""
-    request_started = time.perf_counter()
+    started = time.perf_counter()
     model_input = _decode_hc_tj_async_request(request_data)
-    decode_ms = (time.perf_counter() - request_started) * 1000
     if model_input.remaining_actions is not None and not _pipeline_has_rtc():
         raise ProtocolError(
             "remaining_actions requires the loaded model to configure "
@@ -241,25 +245,23 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
     if grad_cam not in ("true", "false"):
         raise ProtocolError("grad_cam must be true or false")
     selectors = {}
-    for name, upper in (("joint", 16), ("step", ACTION_HORIZON)):
-        value = request_data.get(f"grad_cam_{name}")
-        if value is not None:
-            try:
-                index = int(value)
-            except (TypeError, ValueError) as error:
-                raise ProtocolError(
-                    f"grad_cam_{name} must be an integer"
-                ) from error
-            if str(index) != str(value) or not 0 <= index < upper:
-                raise ProtocolError(f"grad_cam_{name} must be in [0, {upper})")
-            if grad_cam != "true":
-                raise ProtocolError("Grad-CAM selectors require grad_cam=true")
-            selectors[name] = index
-    start_time = time.perf_counter()
+    for name, upper in (
+        ("joint", len(HC_TJ_JOINT_NAMES)),
+        ("step", ACTION_HORIZON),
+    ):
+        index = _form_int(request_data, f"grad_cam_{name}")
+        if index is None:
+            continue
+        if not 0 <= index < upper:
+            raise ProtocolError(f"grad_cam_{name} must be in [0, {upper})")
+        if grad_cam != "true":
+            raise ProtocolError("Grad-CAM selectors require grad_cam=true")
+        selectors[name] = index
+
+    decoded = time.perf_counter()
     explanation = None
     with _pipeline_lock:
-        pipeline_started = time.perf_counter()
-        lock_wait_ms = (pipeline_started - start_time) * 1000
+        locked = time.perf_counter()
         if grad_cam == "true":
             from projects.holobrain.scripts.hc_tj_grad_cam import (
                 infer_with_grad_cam,
@@ -271,16 +273,16 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
         else:
             with torch.inference_mode():
                 output = pipeline(model_input)
-    inference_ms = (time.perf_counter() - start_time) * 1000
     actions = torch.as_tensor(output.action).detach().cpu().numpy()
-    total_ms = (time.perf_counter() - request_started) * 1000
+    finished = time.perf_counter()
+    total_ms = (finished - started) * 1000
     logger.info(
         "[inference-diag] decode_ms=%.2f lock_wait_ms=%.2f "
         "pipeline_and_copy_ms=%.2f total_ms=%.2f capacity_hz=%.3f "
         "points=%d horizon_s=%.3f",
-        decode_ms,
-        lock_wait_ms,
-        (time.perf_counter() - pipeline_started) * 1000,
+        (decoded - started) * 1000,
+        (locked - decoded) * 1000,
+        (finished - locked) * 1000,
         total_ms,
         1000 / max(total_ms, 0.001),
         len(actions),
@@ -294,264 +296,65 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
     ):
         raise RuntimeError(
             "pipeline returned invalid HC-TJ actions; expected finite "
-            "[1..64,16], "
-            f"got {actions.shape}"
+            f"[1..{ACTION_HORIZON},16], got {actions.shape}"
         )
-    _print_task_progress(output)
+    if output.task_progress is not None:
+        # Progress line displayed by the local launcher.
+        print(f"[task_progress] {output.task_progress.item():.1%}", flush=True)
     return {
         "actions": actions.astype(np.float32).tolist(),
         "joint_names": list(HC_TJ_JOINT_NAMES),
         "action_hz": ACTION_HZ,
         "action_horizon": len(actions),
-        "inference_ms": inference_ms,
+        "inference_ms": (finished - decoded) * 1000,
         **({"grad_cam": explanation} if explanation is not None else {}),
     }
 
 
-def _decode_hc_tj_request(
-    request_data: dict[str, Any],
-) -> MultiArmManipulationInput:
-    """Decode hc_tj's head RGB-D, zhi_Link-to-eye and 14-joint schema."""
-    intrinsic = np.eye(4, dtype=np.float64)
-    intrinsic[:3, :3] = _load_npy(request_data, "head_intrinsic", np.float64)
-    right_arm_state = _load_npy(request_data, "right_arm_state", np.float32)
-    left_arm_state = _load_npy(request_data, "left_arm_state", np.float32)
-    joint_state = np.concatenate([right_arm_state, left_arm_state], axis=-1)[
-        None, :
-    ]
-    return MultiArmManipulationInput(
-        image={"head": [_load_npy(request_data, "head_color", np.uint8)]},
-        depth={
-            "head": [
-                _load_npy(request_data, "head_depth", np.float64) / 1000.0
-            ]
-        },
-        history_joint_state=joint_state,
-        intrinsic={"head": intrinsic},
-        t_world2cam={
-            "head": _load_npy(request_data, "head_world2cam", np.float64)
-        },
-        instruction=request_data.get("instruction", ""),
-    )
+def _reject(controlled: bool):
+    """Return an error response unless the route fits the service mode.
 
-
-def decode_request(request_data: dict[str, Any]) -> MultiArmManipulationInput:
-    """Decode a multipart request according to the configured robot profile."""
-    if args.input_profile == HC_TJ_PROFILE:
-        return _decode_hc_tj_request(request_data)
-    if args.input_profile != TRI_CAMERA_PROFILE:
-        raise ValueError(f"Unsupported input profile: {args.input_profile!r}")
-    images = {
-        "left": [
-            np.load(BytesIO(request_data["left_color"].read())).astype(
-                np.uint8
-            )
-        ],
-        "right": [
-            np.load(BytesIO(request_data["right_color"].read())).astype(
-                np.uint8
-            )
-        ],
-        "middle": [
-            np.load(BytesIO(request_data["middle_color"].read())).astype(
-                np.uint8
-            )
-        ],
-    }
-
-    depths = {
-        "left": [
-            np.load(BytesIO(request_data["left_depth"].read())).astype(
-                np.float64
-            )
-            / 1000.0
-        ],
-        "right": [
-            np.load(BytesIO(request_data["right_depth"].read())).astype(
-                np.float64
-            )
-            / 1000.0
-        ],
-        "middle": [
-            np.load(BytesIO(request_data["middle_depth"].read())).astype(
-                np.float64
-            )
-            / 1000.0
-        ],
-    }
-
-    left_arm_state = np.load(
-        BytesIO(request_data["left_arm_state"].read())
-    ).astype(np.float32)
-    right_arm_state = np.load(
-        BytesIO(request_data["right_arm_state"].read())
-    ).astype(np.float32)
-    joint_state = np.concatenate([left_arm_state, right_arm_state], axis=-1)[
-        None, :
-    ]
-
-    intrinsics = np.eye(4)[None].repeat(3, axis=0)
-    intrinsics[0, :3] = np.load(
-        BytesIO(request_data["left_intrinsic"].read())
-    ).astype(np.float64)
-    intrinsics[1, :3] = np.load(
-        BytesIO(request_data["right_intrinsic"].read())
-    ).astype(np.float64)
-    intrinsics[2, :3] = np.load(
-        BytesIO(request_data["middle_intrinsic"].read())
-    ).astype(np.float64)
-    intrinsics = {
-        "left": intrinsics[0],
-        "right": intrinsics[1],
-        "middle": intrinsics[2],
-    }
-
-    remaining_actions = (
-        np.load(BytesIO(request_data["remaining_actions"].read())).astype(
-            np.float32
-        )[None]
-        if request_data.get("remaining_actions") is not None
-        else None
-    )
-
-    if remaining_actions is not None and remaining_actions.size > 0:
-        # downsample the remaining actions
-        remaining_actions = (
-            torch.nn.functional.interpolate(
-                torch.from_numpy(remaining_actions).permute(0, 2, 1),
-                scale_factor=1 / INTERPOLATION,
-                mode="linear",
-                align_corners=True,
-            )
-            .permute(0, 2, 1)
-            .numpy()
+    Controlled routes additionally require the bearer token, checked before
+    any request body is decoded.
+    """
+    if _require_control != controlled:
+        error = (
+            "controlled inference requires v2"
+            if _require_control
+            else "controlled inference is not enabled"
         )
-    else:
-        remaining_actions = None
-
-    return MultiArmManipulationInput(
-        image=images,
-        depth=depths,
-        history_joint_state=joint_state,  # type: ignore
-        intrinsic=intrinsics,
-        instruction=request_data.get("instruction", ""),
-        remaining_actions=remaining_actions,
-        delay_horizon=int(request_data.get("delay_horizon", 0)),
-    )
+        return jsonify({"error": error}), 409
+    if controlled and not secrets.compare_digest(
+        request.headers.get("Authorization", ""), f"Bearer {_control_token}"
+    ):
+        return jsonify({"error": "unauthorized"}), 401
+    return None
 
 
-def infer(request_data):
-    """Run inference and return the legacy interpolated action response."""
+def _serve_inference(run: Callable[[dict[str, Any]], dict[str, Any]]):
+    """Run inference on the multipart request and map errors to HTTP."""
     try:
-        model_input = decode_request(request_data)
-        with _pipeline_lock:
-            output = pipeline(model_input)
-        actions = output.action
-
-        actions = torch.nn.functional.interpolate(
-            actions.permute(1, 0)[None],
-            scale_factor=INTERPOLATION,
-            mode="linear",
-            align_corners=True,
-        )[0].permute(1, 0)
-        actions = actions[: int(args.valid_action_step * INTERPOLATION)]
-
-        action_values = actions.cpu().numpy()
-        if args.input_profile == HC_TJ_PROFILE:
-            res = dict(
-                right_arm_actions=action_values[:, : args.num_joints].tolist(),
-                left_arm_actions=action_values[:, args.num_joints :].tolist(),
-                action_horizon=len(actions),
-            )
-        else:
-            res = dict(
-                left_arm_actions=action_values[:, : args.num_joints].tolist(),
-                right_arm_actions=action_values[:, args.num_joints :].tolist(),
-                action_horizon=len(actions),
-            )
-        _print_task_progress(output)
-        return res
-    except Exception as e:
-        logging.exception(f"Error during inference: {e}")
-        return None
-
-
-def _print_task_progress(output: MultiArmManipulationOutput) -> None:
-    """Emit the optional progress line displayed by the local launcher."""
-    if output.task_progress is not None:
-        print(f"[task_progress] {output.task_progress.item():.1%}", flush=True)
-
-
-@app.route(f"/{args.server_name}", methods=["POST"])
-def model_infer():
-    if _require_control:
-        return jsonify({"error": "controlled inference requires v2"}), 409
-    try:
-        data = {**request.files, **request.form}
-
-        required_keys = [
-            "left_color",
-            "middle_color",
-            "right_color",
-            "left_depth",
-            "middle_depth",
-            "right_depth",
-            "left_intrinsic",
-            "middle_intrinsic",
-            "right_intrinsic",
-            "left_arm_state",
-            "right_arm_state",
-            "instruction",
-        ]
-        if args.input_profile == HC_TJ_PROFILE:
-            required_keys = [
-                "head_color",
-                "head_depth",
-                "head_intrinsic",
-                "head_world2cam",
-                "right_arm_state",
-                "left_arm_state",
-                "instruction",
-            ]
-        for key in required_keys:
-            if key not in data:
-                return jsonify({"error": f"Missing key: {key}"}), 400
-
-        res = infer(data)
-        if res is None:
-            return jsonify({"error": "Inference failed"}), 500
-        return Response(json.dumps(res), mimetype="application/json")
-    except Exception as e:
-        logging.error(f"Error in endpoint: {e}")
-        return jsonify({"error": str(e)}), 500
+        return jsonify(run({**request.files, **request.form}))
+    except ProtocolError as error:
+        logger.warning("Rejected HC-TJ inference request: %s", error)
+        return jsonify({"error": str(error), "error_type": "protocol"}), 400
+    except Exception as error:
+        logger.exception("HC-TJ inference failed")
+        return jsonify({"error": str(error), "error_type": "inference"}), 500
 
 
 @app.route(f"/{args.server_name}/hc_tj_async/v1", methods=["POST"])
 def hc_tj_async_model_infer():
     """Serve the strict HC-TJ 30 Hz, 16-axis asynchronous protocol."""
-    if _require_control:
-        return jsonify({"error": "controlled inference requires v2"}), 409
-    try:
-        data = {**request.files, **request.form}
-        return jsonify(_infer_hc_tj_async(data))
-    except ProtocolError as error:
-        logger.warning("Rejected HC-TJ asynchronous request: %s", error)
-        return jsonify({"error": str(error), "error_type": "protocol"}), 400
-    except Exception as error:
-        logger.exception("HC-TJ asynchronous inference failed")
-        return jsonify({"error": str(error), "error_type": "inference"}), 500
+    return _reject(controlled=False) or _serve_inference(_infer_hc_tj_async)
 
 
 @app.route(f"/{args.server_name}/hc_tj_control/v1", methods=["GET", "POST"])
 def hc_tj_control_update():
     """Apply control or read counters without waiting for the model."""
-    if not _require_control:
-        return jsonify({"error": "controlled inference is not enabled"}), 409
-    if not secrets.compare_digest(
-        request.headers.get("Authorization", ""), f"Bearer {_control_token}"
-    ):
-        return jsonify({"error": "unauthorized"}), 401
-    if getattr(request, "method", "POST") == "GET":
+    if rejected := _reject(controlled=True):
+        return rejected
+    if request.method == "GET":
         with _control_gate.lock:
             return jsonify(
                 {
@@ -571,37 +374,31 @@ def hc_tj_control_update():
 
 @app.route(f"/{args.server_name}/hc_tj_async/v2", methods=["POST"])
 def hc_tj_controlled_model_infer():
-    """Compute continuously; mark whether this result may execute."""
-    if not _require_control:
-        return jsonify({"error": "controlled inference is not enabled"}), 409
-    if not secrets.compare_digest(
-        request.headers.get("Authorization", ""), f"Bearer {_control_token}"
-    ):
-        return jsonify({"error": "unauthorized"}), 401
-    try:
-        # Authentication protects model access. Ownership gates only execution
-        # of the result, so OFF/HOLD/MANUAL still perform model inference.
-        data = {**request.files, **request.form}
-        window = str(data.get("control_window", ""))
-        server = str(data.get("control_server", ""))
-        result = _controlled_inference.run(
-            window, server, lambda: _infer_hc_tj_async(data)
+    """Compute continuously; mark whether this result may execute.
+
+    Authentication protects model access. Ownership gates only execution of
+    the result, so OFF/HOLD/MANUAL still perform model inference.
+    """
+
+    def run(data: dict[str, Any]) -> dict[str, Any]:
+        return _controlled_inference.run(
+            str(data.get("control_window", "")),
+            str(data.get("control_server", "")),
+            lambda: _infer_hc_tj_async(data),
         )
-        return jsonify(result)
-    except ProtocolError as error:
-        return jsonify({"error": str(error), "error_type": "protocol"}), 400
-    except Exception as error:
-        logger.exception("Controlled HC-TJ inference failed")
-        return jsonify({"error": str(error), "error_type": "inference"}), 500
+
+    return _reject(controlled=True) or _serve_inference(run)
 
 
 if __name__ == "__main__":
-    if _require_control:
-        # A native request thread owns the single model slot. Control requests
-        # use separate threads; no gevent loop waits on a native model lock.
-        http_server = make_control_server("", args.port, app)
-    else:
-        http_server = WSGIServer(("", args.port), app)
+    # Controlled mode: a native request thread owns the single model slot and
+    # control requests use separate threads, so no gevent loop waits on the
+    # native model lock.
+    http_server = (
+        make_control_server("", args.port, app)
+        if _require_control
+        else WSGIServer(("", args.port), app)
+    )
     try:
         http_server.serve_forever()
     except KeyboardInterrupt:
