@@ -65,6 +65,7 @@ def _robot_kinematics(robot_type: str):
     zero = torch.zeros((1, len(names)), dtype=torch.float32)
     # pytorch_kinematics returns reference -> root. The historical
     # T_base2world field needs root -> reference.
+    # 腰部置0，计算zhi_link到base的变换矩阵,然后求逆
     ref_to_root_mat = chain.forward_kinematics(zero)[
         profile.reference_frame
     ].get_matrix()[0]

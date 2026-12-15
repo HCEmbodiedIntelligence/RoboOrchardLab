@@ -113,11 +113,11 @@ class HcTjAsyncClientConfig:
     request_timeout_s: float = 30.0
     camera_timeout_s: float = 1.0
     state_timeout_s: float = 0.6
-    max_arm_velocity_rad_s: float = 10.0
-    max_arm_acceleration_rad_s2: float = 1.0
+    max_arm_velocity_rad_s: float = 0.5
+    max_arm_acceleration_rad_s2: float = 0.5
     """Command acceleration bound retained across chunks, in rad/s²."""
-    first_point_jump_rad: float = 2.0
-    latency_ewma_alpha: float = 0.9
+    first_point_jump_rad: float = 4.0
+    latency_ewma_alpha: float = 0.1
     robot_profile: RobotProfile = X1_REAL
     ownership_topic: str = ""
 
