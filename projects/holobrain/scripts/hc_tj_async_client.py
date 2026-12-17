@@ -93,7 +93,8 @@ class HcTjAsyncClientConfig:
     """Configure the HC-TJ observation, inference, and control boundaries.
 
     robot_profile supplies ROS topics, message types, body joint layout,
-    hand command format, and DAgger safety bounds. The first camera
+    and hand command format; motion and safety bounds sync from robot
+    ownership (/status/control/ownership). The first camera
     supplies the head RGB-D streams used for inference.
     ownership_topic overrides the profile's DAgger control-ownership topic
     when explicitly provided.

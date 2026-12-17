@@ -45,9 +45,9 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(
-            config(enable_control=True, max_arm_velocity_rad_s=0.25)
-        )
+        node = ros.create(config(enable_control=True))
+        node.limiter.max_velocity_rad_s = 0.25
+        node.limiter.max_acceleration_rad_s2 = 1.0
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node._reset_complete = True
         node.limiter.reset(q[:14])
@@ -87,9 +87,11 @@ class TestContinuousExecution:
             config(
                 enable_control=True,
                 inference_hz=inference_hz,
-                max_arm_velocity_rad_s=0.25,
             )
         )
+        node.limiter.max_velocity_rad_s = 0.25
+        node.limiter.max_acceleration_rad_s2 = 1.0
+        node._first_point_jump_rad = 0.5
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         feedback(node, ros)
         node._reset_complete = True
@@ -127,9 +129,9 @@ class TestContinuousExecution:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        node = ros.create(
-            config(enable_control=True, max_arm_velocity_rad_s=0.25)
-        )
+        node = ros.create(config(enable_control=True))
+        node.limiter.max_velocity_rad_s = 0.25
+        node.limiter.max_acceleration_rad_s2 = 1.0
         feedback(node, ros)
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node._reset_complete = True
@@ -446,6 +448,14 @@ def ros(monkeypatch):
         node.destroy_node()
 
 
+DEFAULT_TEST_MOTION_LIMITS = {
+    "first_point_jump_rad": 0.5,
+    "max_target_error_rad": 0.3,
+    "max_arm_velocity_rad_s": 2.0,
+    "max_arm_acceleration_rad_s2": 3.0,
+}
+
+
 def send_state(
     node,
     ros,
@@ -465,7 +475,9 @@ def send_state(
         dagger_enabled=dagger_enabled,
         published_stamp_ns=node.now_ns,
     )
-    if motion_limits is not None:
+    if motion_limits is None:
+        payload["motion_limits"] = dict(DEFAULT_TEST_MOTION_LIMITS)
+    elif motion_limits is not False:
         payload["motion_limits"] = motion_limits
     msg = ros.Message()
     msg.data = json.dumps(payload)
@@ -534,8 +546,12 @@ class TestFeedbackRecovery:
         assert node._diagnostic_counts["chunks_accepted"] == 9
         assert node._feedback_pause is None
         assert np.min(velocities) >= 0.0
-        assert np.max(velocities) == pytest.approx(1.0)
-        assert np.max(np.abs(np.diff(velocities))) <= 0.010001
+        assert np.max(velocities) == pytest.approx(
+            middleware_limits["max_arm_velocity_rad_s"]
+        )
+        assert np.max(np.abs(np.diff(velocities))) <= (
+            middleware_limits["max_arm_acceleration_rad_s2"] * 0.01 + 1e-6
+        )
         assert node._tracking_error_max_rad < 0.15
 
     def test_tracking_limit_discards_old_trajectory_until_manual_rearm(
@@ -605,7 +621,11 @@ class TestFeedbackRecovery:
             node.config.robot_profile.joint_command
         ].messages
         assert len(messages) == 1
-        assert messages[0].position[3] == pytest.approx(q[3] + 0.0001)
+        step = (
+            DEFAULT_TEST_MOTION_LIMITS["max_arm_acceleration_rad_s2"]
+            / node.config.control_hz**2
+        )
+        assert messages[0].position[3] == pytest.approx(q[3] + step)
 
     @pytest.mark.parametrize("age_ns", [-80_000_000, 600_000_000])
     def test_ownership_timing_violation_requires_manual_recovery(
@@ -1100,7 +1120,8 @@ def test_queued_feedback_cannot_reseed_limiter(config, ros):
 
 
 def test_trimmed_jump_reports_joint_and_raw_prediction(config, ros):
-    node = ros.create(config(enable_control=True, first_point_jump_rad=0.3))
+    node = ros.create(config(enable_control=True))
+    node._first_point_jump_rad = 0.3
     feedback(node, ros)
     q = np.asarray(DEFAULT_JOINT_POSITIONS)
     actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
@@ -1131,7 +1152,6 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=0.6,
                 camera_timeout_s=camera_timeout,
             )
         )
@@ -1198,7 +1218,6 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=0.6,
             )
         )
         send_state(node, ros, "HOLD")
@@ -1686,9 +1705,6 @@ class TestCommandLine:
                 "request_timeout_s": 10.0,
                 "camera_timeout_s": 2.0,
                 "state_timeout_s": 0.5,
-                "max_arm_velocity_rad_s": 2.5,
-                "max_arm_acceleration_rad_s2": 0.5,
-                "first_point_jump_rad": 0.4,
             },
         ],
     )
@@ -1700,7 +1716,6 @@ class TestCommandLine:
             "HC_TJ_INFERENCE_HZ",
             "HC_TJ_CONTROL_HZ",
             "HC_TJ_STATE_TIMEOUT_S",
-            "HC_TJ_FIRST_POINT_JUMP_RAD",
         ):
             monkeypatch.delenv(env_key, raising=False)
         argv = [
@@ -1729,13 +1744,11 @@ class TestCommandLine:
             control_token="e" * 16,
             inference_hz=12.0,
             state_timeout_s=0.45,
-            first_point_jump_rad=0.6,
         )
         monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", "g" * 16)
         monkeypatch.setenv("HC_TJ_CONTROL_TOKEN", expected.control_token)
         monkeypatch.setenv("HC_TJ_INFERENCE_HZ", "12.0")
         monkeypatch.setenv("HC_TJ_STATE_TIMEOUT_S", "0.45")
-        monkeypatch.setenv("HC_TJ_FIRST_POINT_JUMP_RAD", "0.6")
         argv = [
             "client",
             "--server-url",
@@ -1758,8 +1771,6 @@ class TestCommandLine:
                 "10.0",
                 "--state-timeout-s",
                 "0.8",
-                "--first-point-jump-rad",
-                "0.8",
             ]
         )
         assert client._parse_args() == config(
@@ -1767,5 +1778,35 @@ class TestCommandLine:
             control_token="c" * 16,
             inference_hz=10.0,
             state_timeout_s=0.8,
-            first_point_jump_rad=0.8,
         )
+        for removed_flag in (
+            "--first-point-jump-rad",
+            "--max-target-error-rad",
+            "--max-arm-velocity-rad-s",
+            "--max-arm-acceleration-rad-s2",
+        ):
+            monkeypatch.setattr(sys, "argv", [*argv, removed_flag, "0.5"])
+            with pytest.raises(SystemExit):
+                client._parse_args()
+
+    def test_dagger_blocks_output_until_ownership_provides_motion_limits(
+        self, config, ros
+    ):
+        node = ros.create(
+            config(
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+            )
+        )
+        send_state(node, ros, "AUTO", 1, motion_limits=False)
+        assert not node._motion_limits_ready
+        assert not node._window_allowed(node._control_window)
+        node.now_ns += 1
+        send_state(node, ros, "AUTO", 2)
+        assert node._motion_limits_ready
+        assert node._window_allowed(node._control_window)
+        assert node._first_point_jump_rad == pytest.approx(0.5)
+        assert node._tracking_limit_rad == pytest.approx(0.3)
+        assert node.limiter.max_velocity_rad_s == pytest.approx(2.0)
+        assert node.limiter.max_acceleration_rad_s2 == pytest.approx(3.0)
