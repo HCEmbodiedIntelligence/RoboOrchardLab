@@ -27,7 +27,10 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from projects.holobrain.scripts.hc_tj_async_core import HC_TJ_JOINT_NAMES
+from projects.holobrain.scripts.hc_tj_async_core import (
+    HC_TJ_JOINT_NAMES,
+    X1L_JOINT_NAMES,
+)
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[4]
@@ -75,9 +78,10 @@ class _FakePipeline:
         cls.load_kwargs = kwargs
         return cls()
 
-    def __call__(self, _model_input):
+    def __call__(self, model_input):
+        dim = len(model_input.history_joint_state[0])
         return types.SimpleNamespace(
-            action=torch.zeros((64, 16)), task_progress=None
+            action=torch.zeros((64, dim)), task_progress=None
         )
 
 
@@ -187,10 +191,11 @@ class InferenceServerScriptTest(unittest.TestCase):
 
     def test_decodes_and_returns_native_16_axis_actions(self):
         module = _load_script_module()
-        model_input = module._decode_hc_tj_async_request(
+        model_input, joint_names = module._decode_hc_tj_async_request(
             self._valid_async_request()
         )
         self.assertEqual(model_input.history_joint_state[0].shape, (16,))
+        self.assertEqual(joint_names, HC_TJ_JOINT_NAMES)
 
         with redirect_stdout(StringIO()) as stdout:
             output = module._infer_hc_tj_async(self._valid_async_request())
@@ -252,7 +257,7 @@ class InferenceServerScriptTest(unittest.TestCase):
         )
         request_data["delay_horizon"] = "1"
 
-        model_input = module._decode_hc_tj_async_request(request_data)
+        model_input, _ = module._decode_hc_tj_async_request(request_data)
 
         self.assertEqual(model_input.remaining_actions.shape, (1, 3, 16))
         request_data = self._valid_async_request()
@@ -294,6 +299,53 @@ class InferenceServerScriptTest(unittest.TestCase):
         request_data["grad_cam_step"] = "64"
         with self.assertRaisesRegex(ValueError, r"grad_cam_step must be in"):
             module._infer_hc_tj_async(request_data)
+
+    def test_decodes_x1l_multi_camera_and_waist_fk_or_20dof_request(self):
+        module = _load_script_module()
+        req = self._valid_async_request()
+        req["camera_names"] = json.dumps(["head", "left_wrist", "right_wrist"])
+        req["fk_joint_state"] = self._npy(np.zeros(4, dtype=np.float32))
+        for cam in ("left_wrist", "right_wrist"):
+            req[f"{cam}_color"] = self._npy(
+                np.zeros((6, 8, 3), dtype=np.uint8)
+            )
+            req[f"{cam}_depth"] = self._npy(np.ones((6, 8), dtype=np.float32))
+            req[f"{cam}_intrinsic"] = self._npy(np.eye(4, dtype=np.float64))
+            req[f"{cam}_extrinsic"] = self._npy(np.eye(4, dtype=np.float64))
+        model_input, joint_names = module._decode_hc_tj_async_request(req)
+        self.assertEqual(joint_names, HC_TJ_JOINT_NAMES)
+        self.assertEqual(
+            set(model_input.image),
+            {"head", "left_wrist", "right_wrist"},
+        )
+        self.assertEqual(model_input.fk_joint_state.shape, (4,))
+
+        req_missing_fk = self._valid_async_request()
+        req_missing_fk["camera_names"] = json.dumps(
+            ["head", "left_wrist", "right_wrist"]
+        )
+        for cam in ("left_wrist", "right_wrist"):
+            req_missing_fk[f"{cam}_color"] = self._npy(
+                np.zeros((6, 8, 3), dtype=np.uint8)
+            )
+            req_missing_fk[f"{cam}_depth"] = self._npy(
+                np.ones((6, 8), dtype=np.float32)
+            )
+            req_missing_fk[f"{cam}_intrinsic"] = self._npy(
+                np.eye(4, dtype=np.float64)
+            )
+            req_missing_fk[f"{cam}_extrinsic"] = self._npy(
+                np.eye(4, dtype=np.float64)
+            )
+        with self.assertRaisesRegex(ValueError, "fk_joint_state"):
+            module._decode_hc_tj_async_request(req_missing_fk)
+
+        req20 = self._valid_async_request()
+        req20["joint_names"] = json.dumps(X1L_JOINT_NAMES)
+        req20["current_state"] = self._npy(np.zeros(20, dtype=np.float32))
+        output20 = module._infer_hc_tj_async(req20)
+        self.assertEqual(np.asarray(output20["actions"]).shape, (64, 20))
+        self.assertEqual(output20["joint_names"], list(X1L_JOINT_NAMES))
 
 
 if __name__ == "__main__":

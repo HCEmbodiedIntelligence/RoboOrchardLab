@@ -46,7 +46,11 @@ class TestContinuousExecution:
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
         node = ros.create(
-            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+            config(
+                enable_control=True,
+                max_arm_velocity_rad_s=0.25,
+                max_arm_acceleration_rad_s2=1.0,
+            )
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node._reset_complete = True
@@ -88,6 +92,7 @@ class TestContinuousExecution:
                 enable_control=True,
                 inference_hz=inference_hz,
                 max_arm_velocity_rad_s=0.25,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -128,7 +133,11 @@ class TestContinuousExecution:
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
         node = ros.create(
-            config(enable_control=True, max_arm_velocity_rad_s=0.25)
+            config(
+                enable_control=True,
+                max_arm_velocity_rad_s=0.25,
+                max_arm_acceleration_rad_s2=1.0,
+            )
         )
         feedback(node, ros)
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -191,7 +200,7 @@ class TestContinuousExecution:
             TimedValue(node.now_ns, None, time.monotonic()) for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         entered, release = threading.Event(), threading.Event()
         workers = []
@@ -273,7 +282,7 @@ class TestContinuousExecution:
             for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         entered, release = threading.Event(), threading.Event()
 
@@ -318,11 +327,12 @@ def config(tmp_path):
 
     def build(**kwargs):
         dagger = kwargs.get("enable_dagger", False)
+        urdf_path = kwargs.pop("urdf_path", urdf)
         return client.HcTjAsyncClientConfig(
             server_url="http://localhost/holobrain/hc_tj_async/"
             + ("v2" if dagger else "v1"),
             instruction="pick",
-            urdf_path=urdf,
+            urdf_path=urdf_path,
             depth_units_per_meter=1000,
             **kwargs,
         )
@@ -354,7 +364,9 @@ def ros(monkeypatch):
             self.timers = []
             self.now_ns = 1_000_000_000
 
-        def create_subscription(self, kind, topic, callback, qos, callback_group=None):
+        def create_subscription(
+            self, kind, topic, callback, qos, callback_group=None
+        ):
             self.subscriptions[topic] = (kind, callback, qos)
             self.subscription_groups[topic] = callback_group
 
@@ -485,6 +497,7 @@ class TestFeedbackRecovery:
                 enable_dagger=True,
                 control_token="x" * 16,
                 max_arm_velocity_rad_s=2.0,
+                max_arm_acceleration_rad_s2=1.0,
                 first_point_jump_rad=1.0,
                 robot_profile=profile,
             )
@@ -539,6 +552,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -607,6 +621,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         send_state(node, ros)
@@ -640,6 +655,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         send_state(node, ros)
@@ -744,6 +760,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         node._pause_feedback(client._FeedbackTimingError("test timing"))
@@ -776,6 +793,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         send_state(node, ros)
@@ -800,6 +818,7 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
+                max_arm_acceleration_rad_s2=1.0,
             )
         )
         send_state(node, ros)
@@ -1146,7 +1165,7 @@ class TestDaggerBoundary:
         monkeypatch.setattr(
             node.observations,
             "synchronized",
-            lambda: snapshot + (np.eye(4), np.eye(4)),
+            lambda: (snapshot + (np.eye(4), np.eye(4)), {}),
         )
         monkeypatch.setattr(client, "_build_request", lambda *args: ({}, {}))
         actions = np.tile(np.r_[joints[:7], 0, joints[7:14], 0], (12, 1))
@@ -1237,7 +1256,8 @@ class TestDaggerBoundary:
             "synchronized",
             lambda: (
                 tuple(TimedValue(stamp, None, received) for _ in range(3))
-                + (np.eye(4), np.eye(4))
+                + (np.eye(4), np.eye(4)),
+                {},
             ),
         )
         node._inference_tick()
@@ -1250,7 +1270,7 @@ class TestDaggerBoundary:
         stamp += 1
         node._inference_tick()
         node._future.result(timeout=1)
-        assert built[0][-2:] == (None, 0)
+        assert built[0][4:6] == (None, 0)
         node._inference_tick()
         node._control_tick()
         assert node.fault is None and node._jump_rejections == 0
@@ -1261,7 +1281,10 @@ class TestDaggerBoundary:
     def test_repeated_jumps_wait_for_a_new_hc_grant(self, config, ros):
         node = ros.create(
             config(
-                enable_dagger=True, control_token="x" * 16, enable_control=True
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+                first_point_jump_rad=2.0,
             )
         )
         send_state(node, ros)
@@ -1312,7 +1335,10 @@ class TestDaggerBoundary:
     ):
         node = ros.create(
             config(
-                enable_dagger=True, control_token="x" * 16, enable_control=True
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+                first_point_jump_rad=2.0,
             )
         )
         send_state(node, ros, dagger_enabled=dagger_enabled)
@@ -1332,7 +1358,10 @@ class TestDaggerBoundary:
     def test_pause_clears_both_blocks_and_no_fault_or_reset(self, config, ros):
         node = ros.create(
             config(
-                enable_dagger=True, control_token="x" * 16, enable_control=True
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+                first_point_jump_rad=2.0,
             )
         )
         send_state(node, ros)
@@ -1384,7 +1413,7 @@ class TestDaggerBoundary:
             for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: preview_snapshot
+            node.observations, "synchronized", lambda: (preview_snapshot, {})
         )
         preview_built = []
         preview_forms = []
@@ -1400,7 +1429,7 @@ class TestDaggerBoundary:
         )
         node._inference_tick()
         node._discard_future.result(timeout=1)
-        assert preview_built[0][-2:] == (None, 0)
+        assert preview_built[0][4:6] == (None, 0)
         assert preview_forms[0]["control_window"] == node._control_window
         assert node._native_actions is None
 
@@ -1420,7 +1449,7 @@ class TestDaggerBoundary:
             for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         built = []
         monkeypatch.setattr(
@@ -1433,7 +1462,7 @@ class TestDaggerBoundary:
         )
         node._inference_tick()
         node._future.result(timeout=1)
-        assert built[0][-2:] == (None, 0)
+        assert built[0][4:6] == (None, 0)
         assert node._native_actions is None
         assert node.fault is None
 
@@ -1451,7 +1480,7 @@ class TestDaggerBoundary:
             np.eye(4),
         )
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         monkeypatch.setattr(
             client,
@@ -1464,7 +1493,10 @@ class TestDaggerBoundary:
     def test_closed_gate_prevents_initial_reset(self, config, ros):
         node = ros.create(
             config(
-                enable_dagger=True, control_token="x" * 16, enable_control=True
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+                first_point_jump_rad=2.0,
             )
         )
         node._reset_complete = False
@@ -1501,7 +1533,7 @@ class TestDaggerBoundary:
             for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         node._inference_tick()
         assert node.fault is None and node._future is None
@@ -1523,7 +1555,7 @@ class TestDaggerBoundary:
             for _ in range(3)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         built = []
         monkeypatch.setattr(
@@ -1536,7 +1568,7 @@ class TestDaggerBoundary:
         )
         node._inference_tick()
         node._future.result(timeout=1)
-        assert built[0][-2:] == (None, 0)
+        assert built[0][4:6] == (None, 0)
         assert built[0][2:4] == (0.0, 0.0)
 
     def test_permission_is_rechecked_at_final_publication(
@@ -1544,7 +1576,10 @@ class TestDaggerBoundary:
     ):
         node = ros.create(
             config(
-                enable_dagger=True, control_token="x" * 16, enable_control=True
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+                first_point_jump_rad=2.0,
             )
         )
         send_state(node, ros)
@@ -1605,7 +1640,7 @@ class TestDaggerBoundary:
             for value in (color.tobytes(), depth.tobytes(), q)
         ) + (np.eye(4), np.eye(4))
         monkeypatch.setattr(
-            node.observations, "synchronized", lambda: snapshot
+            node.observations, "synchronized", lambda: (snapshot, {})
         )
         actions = np.tile(np.r_[q[:7], 0.8, q[7:14], 0.2], (64, 1))
 
@@ -1721,7 +1756,6 @@ class TestCommandLine:
             inference_hz=12.0,
             state_timeout_s=0.45,
             first_point_jump_rad=0.6,
-            max_arm_acceleration_rad_s2=1.0,
         )
         monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", "g" * 16)
         monkeypatch.setenv("HC_TJ_CONTROL_TOKEN", expected.control_token)
@@ -1760,5 +1794,171 @@ class TestCommandLine:
             inference_hz=10.0,
             state_timeout_s=0.8,
             first_point_jump_rad=0.8,
-            max_arm_acceleration_rad_s2=1.0,
+        )
+
+
+class TestX1LRealMultiCameraAndWaist:
+    def test_x1l_16dof_syncs_three_cameras_and_holds_measured_waist(
+        self, config, ros, monkeypatch
+    ):
+        cv2 = pytest.importorskip("cv2")
+        profile = client.LIVE_ROBOT_PROFILES["X1L_REAL"]
+        cfg = config(
+            enable_control=True,
+            enable_dagger=True,
+            control_token="x" * 16,
+            robot_profile=profile,
+            urdf_path=profile.urdf,
+        )
+        node = ros.create(cfg)
+        send_state(node, ros)
+        node._gate.resume_started -= 0.001
+        node.now_ns += 1_000_000
+
+        color_ok, color = cv2.imencode(".jpg", np.zeros((4, 6, 3), np.uint8))
+        depth_ok, depth = cv2.imencode(
+            ".png", np.full((4, 6), 1200, np.uint16)
+        )
+        assert color_ok and depth_ok
+
+        measured_joints = np.zeros(18, dtype=np.float64)
+        measured_joints[14:] = [0.05, -0.12, 0.21, -0.08]
+        joint_msg = ros.Message()
+        joint_msg.header.stamp = node.get_clock().now().to_msg()
+        joint_msg.name = list(profile.control_joints)
+        joint_msg.position = measured_joints.tolist()
+        node._on_joints(joint_msg)
+        node.limiter.reset(measured_joints[:14])
+
+        for cam in profile.cameras:
+            info_msg = ros.Message()
+            info_msg.width = 6
+            info_msg.height = 4
+            info_msg.k = [500.0, 0.0, 3.0, 0.0, 500.0, 2.0, 0.0, 0.0, 1.0]
+            info_msg.d = [0.0] * 5
+            node.subscriptions[cam.calibration][1](info_msg)
+
+            tf_msg = ros.Message()
+            tf_msg.header = SimpleNamespace(
+                stamp=node.get_clock().now().to_msg(),
+                frame_id="base_link",
+            )
+            tf_msg.child_frame_id = f"{cam.column}_optical"
+            tf_msg.transform = SimpleNamespace(
+                translation=SimpleNamespace(x=0.1, y=0.2, z=0.9),
+                rotation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+            )
+            node.subscriptions[cam.extrinsics][1](tf_msg)
+
+            c_msg = ros.Message()
+            c_msg.header.stamp = node.get_clock().now().to_msg()
+            c_msg.data = color.tobytes()
+            node.subscriptions[cam.color][1](c_msg)
+
+            d_msg = ros.Message()
+            d_msg.header.stamp = node.get_clock().now().to_msg()
+            d_msg.data = depth.tobytes()
+            node.subscriptions[cam.depth][1](d_msg)
+
+        actions = np.zeros((64, 16), dtype=np.float64)
+        actions[:, 7] = 0.9
+        actions[:, 15] = 0.1
+        captured = {}
+
+        def infer(url, *, files, data, timeout, headers):
+            captured["files"] = set(files)
+            captured["data"] = dict(data)
+            fk_state = np.load(
+                BytesIO(files["fk_joint_state"][1]), allow_pickle=False
+            )
+            np.testing.assert_allclose(fk_state, [0.05, -0.12, 0.21, -0.08])
+            return SimpleNamespace(
+                ok=True,
+                json=lambda: dict(
+                    status="ok",
+                    actions_allowed=True,
+                    control_window=data["control_window"],
+                    control_server=data["control_server"],
+                    actions=actions.tolist(),
+                    joint_names=list(profile.model_joint_names),
+                    action_hz=30,
+                    action_horizon=64,
+                    inference_ms=1.0,
+                ),
+            )
+
+        monkeypatch.setattr(client.requests, "post", infer)
+        node._inference_tick()
+        node._future.result(timeout=1)
+        node._inference_tick()
+        assert node.fault is None
+        assert {
+            "head_color",
+            "head_depth",
+            "head_intrinsic",
+            "zhi_to_eye",
+            "left_wrist_color",
+            "left_wrist_depth",
+            "left_wrist_intrinsic",
+            "left_wrist_extrinsic",
+            "right_wrist_color",
+            "right_wrist_depth",
+            "right_wrist_intrinsic",
+            "right_wrist_extrinsic",
+            "current_state",
+            "fk_joint_state",
+        }.issubset(captured["files"])
+        assert json.loads(captured["data"]["camera_names"]) == [
+            "head",
+            "left_wrist",
+            "right_wrist",
+        ]
+
+        node._control_tick()
+        cmd = node.publishers["/hc_teleop/joint_cmd"].messages[-1]
+        assert cmd.name == list(profile.control_joints)
+        np.testing.assert_allclose(
+            cmd.position[14:], [0.05, -0.12, 0.21, -0.08]
+        )
+        right_hand = node.publishers[
+            "/hc_teleop/joint_cmd_finger_right"
+        ].messages[-1]
+        left_hand = node.publishers[
+            "/hc_teleop/joint_cmd_finger_left"
+        ].messages[-1]
+        assert len(right_hand.name) == 11
+        assert right_hand.name[-1] == "gripper_bin"
+        assert right_hand.position[-1] == 1.0
+        assert left_hand.position[-1] == 0.0
+
+    def test_x1l_20dof_publishes_predicted_waist_targets(self, config, ros):
+        profile = client.LIVE_ROBOT_PROFILES["X1L_20DOF_REAL"]
+        cfg = config(
+            enable_control=True,
+            enable_dagger=True,
+            control_token="x" * 16,
+            robot_profile=profile,
+            urdf_path=profile.urdf,
+        )
+        node = ros.create(cfg)
+        send_state(node, ros)
+
+        measured_joints = np.zeros(18, dtype=np.float64)
+        joint_msg = ros.Message()
+        joint_msg.header.stamp = node.get_clock().now().to_msg()
+        joint_msg.name = list(profile.control_joints)
+        joint_msg.position = measured_joints.tolist()
+        node._on_joints(joint_msg)
+        node.limiter.reset(measured_joints[:14])
+
+        actions = np.zeros((64, 20), dtype=np.float64)
+        actions[:, 16:] = [0.11, -0.22, 0.33, -0.15]
+        node._native_actions = actions
+        node._native_started = time.monotonic()
+        node._control_tick()
+
+        cmd = node.publishers["/hc_teleop/joint_cmd"].messages[-1]
+        assert cmd.name == list(profile.control_joints)
+        np.testing.assert_allclose(
+            cmd.position[14:], [0.11, -0.22, 0.33, -0.15]
         )

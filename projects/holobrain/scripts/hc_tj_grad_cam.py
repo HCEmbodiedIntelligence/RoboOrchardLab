@@ -17,7 +17,6 @@
 """Action-conditioned Grad-CAM for the HoloBrain HC-TJ inference server."""
 
 from __future__ import annotations
-
 from copy import deepcopy
 from typing import Any
 
@@ -36,7 +35,10 @@ def spatial_grad_cam(
     if features.ndim != 5 or features.shape != gradients.shape:
         raise ValueError("Grad-CAM requires matching [B,V,C,H,W] tensors")
     features, gradients = features.float(), gradients.float()
-    if not torch.isfinite(features).all() or not torch.isfinite(gradients).all():
+    if (
+        not torch.isfinite(features).all()
+        or not torch.isfinite(gradients).all()
+    ):
         raise ValueError("Grad-CAM features or gradients are not finite")
     weights = gradients.mean(dim=(-2, -1), keepdim=True)
     cam = (weights * features).sum(dim=2).relu()
@@ -50,7 +52,7 @@ def infer_with_grad_cam(
     joint: int | None = None,
     step: int | None = None,
 ) -> tuple[Any, dict]:
-    """Run one prediction and explain its returned action using spatial Grad-CAM.
+    """Run one prediction and explain its action using spatial Grad-CAM.
 
     Caller must hold the pipeline lock. This uses HoloBrain's differentiable
     ``_forward`` because ``predict`` disables gradients. The decoder's first
@@ -97,24 +99,35 @@ def infer_with_grad_cam(
             results = model.decoder.post_process(raw, data, text_dict=text)
             output = pipeline.envelope_processor.post_process(
                 results, model_input=data, processor_context=context
-
             )
             action = output.action
             if action.ndim != 2:
-                raise ValueError("Grad-CAM expects one [steps,joints] action sequence")
+                raise ValueError(
+                    "Grad-CAM expects one [steps,joints] action sequence"
+                )
             if joint is not None and not 0 <= joint < action.shape[1]:
-                raise ValueError("Grad-CAM joint index is outside the action sequence")
+                raise ValueError(
+                    "Grad-CAM joint index is outside the action sequence"
+                )
             if step is not None and not 0 <= step < action.shape[0]:
-                raise ValueError("Grad-CAM step index is outside the action sequence")
+                raise ValueError(
+                    "Grad-CAM step index is outside the action sequence"
+                )
             selected = action if step is None else action[step : step + 1]
-            selected = selected if joint is None else selected[:, joint : joint + 1]
+            selected = (
+                selected if joint is None else selected[:, joint : joint + 1]
+            )
             score = selected.float().square().mean()
             if len(captured) != 1:
-                raise ValueError("Expected exactly one decoder feature capture")
-            gradients, = torch.autograd.grad(score, captured[0])
+                raise ValueError(
+                    "Expected exactly one decoder feature capture"
+                )
+            (gradients,) = torch.autograd.grad(score, captured[0])
             maps = spatial_grad_cam(captured[0].detach(), gradients.detach())
-            if maps.shape[:2] != (1, 1):
-                raise ValueError("HC-TJ Grad-CAM requires one sample and one head view")
+            if maps.shape[0] != 1 or maps.shape[1] < 1:
+                raise ValueError(
+                    "HC-TJ Grad-CAM requires one sample and >= 1 camera view"
+                )
             explanation = {
                 "method": "grad_cam",
                 "layer": "decoder.feature_maps[0]",

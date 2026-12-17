@@ -17,8 +17,15 @@
 """hc_tj dataset adapters."""
 
 from robo_orchard_lab.dataset.hc_tj.hc_tj_ro_dataset import (
-    HcTjRODataset,
     AddNormTaskProgress,
+    ApplyWaistToBaseEgo,
+    HcTjBodyKinematics,
+    HcTjRODataset,
 )
 
-__all__ = ["HcTjRODataset", "AddNormTaskProgress"]
+__all__ = [
+    "AddNormTaskProgress",
+    "ApplyWaistToBaseEgo",
+    "HcTjBodyKinematics",
+    "HcTjRODataset",
+]

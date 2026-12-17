@@ -74,6 +74,7 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
 )
 
 __all__ = [
+    "HC_TJ_JOINT_NAMES",
     "HcTjAsyncClientConfig",
     "ObservationBuffer",
     "main",
@@ -179,9 +180,9 @@ class HcTjAsyncClientConfig:
             posture = np.asarray(
                 profile.default_joint_positions, dtype=np.float64
             )
-            if posture.shape != (
-                len(profile.control_joints),
-            ) or not np.all(np.isfinite(posture)):
+            if posture.shape != (len(profile.control_joints),) or not np.all(
+                np.isfinite(posture)
+            ):
                 raise ValueError(
                     "robot_profile default_joint_positions must match "
                     "control_joints"
@@ -194,7 +195,7 @@ class HcTjAsyncClientConfig:
 
 
 class ObservationBuffer:
-    """Cache bounded ROS observations and synchronize on RGB time."""
+    """Cache bounded ROS observations and synchronize on head RGB time."""
 
     def __init__(
         self, capacity: int = 120, *, robot_profile: RobotProfile = X1_REAL
@@ -204,26 +205,62 @@ class ObservationBuffer:
         self._lock = threading.Lock()
         self._profile = robot_profile
         self._camera = robot_profile.cameras[0]
+        self._cameras = {cam.column: cam for cam in robot_profile.cameras}
         self._joint_dim = len(robot_profile.control_joints)
         self._waist_indices = robot_profile.waist_indices
-        self._colors: deque[TimedValue] = deque(maxlen=capacity)
-        self._depths: deque[TimedValue] = deque(maxlen=capacity)
+        self._colors_by_cam: dict[str, deque[TimedValue]] = {
+            cam.column: deque(maxlen=capacity) for cam in robot_profile.cameras
+        }
+        self._depths_by_cam: dict[str, deque[TimedValue]] = {
+            cam.column: deque(maxlen=capacity) for cam in robot_profile.cameras
+        }
         self._joints: deque[TimedValue] = deque(maxlen=capacity)
-        self._intrinsic_mat: np.ndarray | None = None
-        self._robot_to_eye_mat: np.ndarray | None = None
-        self._extrinsics_transform: Any | None = None
+        self._intrinsics_by_cam: dict[str, np.ndarray | None] = {
+            cam.column: None for cam in robot_profile.cameras
+        }
+        self._robot_to_cam_by_cam: dict[str, np.ndarray | None] = {
+            cam.column: None for cam in robot_profile.cameras
+        }
+        self._extrinsics_tf_by_cam: dict[str, deque[TimedValue]] = {
+            cam.column: deque(maxlen=capacity) for cam in robot_profile.cameras
+        }
+        self._latest_tf_by_cam: dict[str, Any | None] = {
+            cam.column: None for cam in robot_profile.cameras
+        }
 
-    def add_color(self, timestamp_ns: int, data: bytes) -> None:
+    def _resolve_camera(self, column: str | None) -> str:
+        name = self._camera.column if column is None else column
+        if name not in self._cameras:
+            raise ValueError(
+                f"unknown camera {name!r} for profile {self._profile.name}"
+            )
+        return name
+
+    def add_color(
+        self,
+        timestamp_ns: int,
+        data: bytes,
+        *,
+        camera: str | None = None,
+    ) -> None:
         """Cache one JPEG payload under its message timestamp."""
+        cam = self._resolve_camera(camera)
         with self._lock:
-            self._colors.append(
+            self._colors_by_cam[cam].append(
                 TimedValue(timestamp_ns, bytes(data), time.monotonic())
             )
 
-    def add_depth(self, timestamp_ns: int, data: bytes) -> None:
+    def add_depth(
+        self,
+        timestamp_ns: int,
+        data: bytes,
+        *,
+        camera: str | None = None,
+    ) -> None:
         """Cache one 16UC1 PNG payload under its message timestamp."""
+        cam = self._resolve_camera(camera)
         with self._lock:
-            self._depths.append(
+            self._depths_by_cam[cam].append(
                 TimedValue(timestamp_ns, bytes(data), time.monotonic())
             )
 
@@ -241,86 +278,144 @@ class ObservationBuffer:
                 TimedValue(timestamp_ns, values.copy(), time.monotonic())
             )
 
-    def set_calibration(self, payload: str) -> None:
-        """Validate and atomically replace the camera intrinsic matrix."""
+    def set_calibration(
+        self, payload: str, *, camera: str | None = None
+    ) -> None:
+        """Validate and atomically replace a camera intrinsic matrix."""
+        cam_name = self._resolve_camera(camera)
+        cam_profile = self._cameras[cam_name]
         value = parse_camera_calibration(
-            payload, camera_name=self._camera.frame_id
+            payload, camera_name=cam_profile.frame_id
         )
         with self._lock:
-            self._intrinsic_mat = value
+            self._intrinsics_by_cam[cam_name] = value
 
-    def set_camera_info(self, message: Any) -> None:
-        """Validate and replace the intrinsic matrix from CameraInfo."""
+    def set_camera_info(
+        self, message: Any, *, camera: str | None = None
+    ) -> None:
+        """Validate and atomically replace intrinsics from CameraInfo."""
+        cam_name = self._resolve_camera(camera)
         value = parse_camera_info_msg(message)
         with self._lock:
-            self._intrinsic_mat = value
+            self._intrinsics_by_cam[cam_name] = value
 
-    def set_camera_info(self, message: Any) -> None:
-        """Validate and atomically replace the intrinsic matrix from CameraInfo."""
-        value = parse_camera_info_msg(message)
-        with self._lock:
-            self._intrinsic_mat = value
-
-    def set_extrinsics(self, payload: str) -> None:
-        """Validate and replace the reference-to-camera transform."""
+    def set_extrinsics(
+        self, payload: str, *, camera: str | None = None
+    ) -> None:
+        """Validate and replace a camera's reference-to-camera transform."""
+        cam_name = self._resolve_camera(camera)
+        cam_profile = self._cameras[cam_name]
         value = parse_robot_camera_extrinsics(
             payload,
             reference_frame=self._profile.reference_frame,
-            child_frame=self._camera.pose_child,
+            child_frame=cam_profile.pose_child,
         )
         with self._lock:
-            self._robot_to_eye_mat = value
-            self._extrinsics_transform = None
+            self._robot_to_cam_by_cam[cam_name] = value
+            self._latest_tf_by_cam[cam_name] = None
+            self._extrinsics_tf_by_cam[cam_name].clear()
 
-    def set_extrinsics_transform(self, message: Any) -> None:
+    def set_extrinsics_transform(
+        self, message: Any, *, camera: str | None = None
+    ) -> None:
         """Validate and cache a TransformStamped extrinsics message."""
-        stamped_pose = self._camera.stamped_pose
+        cam_name = self._resolve_camera(camera)
+        cam_profile = self._cameras[cam_name]
+        stamped_pose = cam_profile.stamped_pose
         if stamped_pose is None:
             raise ValueError(
-                f"profile {self._profile.name} does not configure "
-                "TransformStamped extrinsics"
+                f"profile {self._profile.name} camera {cam_name!r} does not "
+                "configure TransformStamped extrinsics"
             )
-        frame_id = str(
-            getattr(getattr(message, "header", None), "frame_id", "")
-        ).strip()
+        header = getattr(message, "header", None)
+        frame_id = str(getattr(header, "frame_id", "")).strip()
+        stamp = getattr(header, "stamp", None)
+        stamp_ns = (
+            int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+            if stamp is not None
+            else 0
+        )
         if frame_id == self._profile.reference_frame:
             value = np.linalg.inv(stamped_pose(message, None))
             with self._lock:
-                self._robot_to_eye_mat = value
-                self._extrinsics_transform = None
+                if (
+                    cam_profile.effective_extrinsics_tolerance_ns is not None
+                    and stamp_ns > 0
+                ):
+                    self._extrinsics_tf_by_cam[cam_name].append(
+                        TimedValue(stamp_ns, value, time.monotonic())
+                    )
+                self._robot_to_cam_by_cam[cam_name] = value
+                self._latest_tf_by_cam[cam_name] = None
         elif (
             self._profile.waist_parent
             and frame_id == self._profile.waist_parent
         ):
             stamped_pose(message, (0.0,) * len(self._waist_indices))
             with self._lock:
-                self._extrinsics_transform = message
-                self._robot_to_eye_mat = None
+                self._latest_tf_by_cam[cam_name] = message
+                self._robot_to_cam_by_cam[cam_name] = None
+                self._extrinsics_tf_by_cam[cam_name].clear()
         else:
             raise ValueError(
                 f"unsupported extrinsics frame_id {frame_id!r} for profile "
                 f"{self._profile.name}"
             )
 
+    def _resolve_camera_extrinsic(
+        self,
+        cam_name: str,
+        target_ns: int,
+        joints: TimedValue,
+    ) -> np.ndarray:
+        cam_profile = self._cameras[cam_name]
+        tol = cam_profile.effective_extrinsics_tolerance_ns
+        tf_queue = self._extrinsics_tf_by_cam[cam_name]
+        if tol is not None and tf_queue:
+            matched = nearest_timed_value(
+                tf_queue,
+                target_ns,
+                tol,
+                stream_name=f"{cam_name}_extrinsics",
+            )
+            return matched.value.copy()
+        latest_tf = self._latest_tf_by_cam[cam_name]
+        if latest_tf is not None:
+            waist = tuple(
+                float(joints.value[index]) for index in self._waist_indices
+            )
+            return np.linalg.inv(cam_profile.stamped_pose(latest_tf, waist))
+        static_mat = self._robot_to_cam_by_cam[cam_name]
+        if static_mat is not None:
+            return static_mat.copy()
+        raise ValueError(f"{cam_name} extrinsics are unavailable")
+
     def synchronized(
         self,
-    ) -> tuple[TimedValue, TimedValue, TimedValue, np.ndarray, np.ndarray]:
-        """Return newest RGB with depth <=50 ms and joints <=20 ms."""
+    ) -> tuple[
+        tuple[TimedValue, TimedValue, TimedValue, np.ndarray, np.ndarray],
+        dict[str, tuple[TimedValue, TimedValue, np.ndarray, np.ndarray]],
+    ]:
+        """Return synchronized head snapshot plus any auxiliary cameras."""
         with self._lock:
-            if (
-                not self._colors
-                or self._intrinsic_mat is None
-                or (
-                    self._robot_to_eye_mat is None
-                    and self._extrinsics_transform is None
+            head_name = self._camera.column
+            head_colors = self._colors_by_cam[head_name]
+            head_intrinsic = self._intrinsics_by_cam[head_name]
+            if not head_colors or head_intrinsic is None:
+                raise ValueError(
+                    "color, calibration, or extrinsics are unavailable"
                 )
+            if (
+                self._robot_to_cam_by_cam[head_name] is None
+                and self._latest_tf_by_cam[head_name] is None
+                and not self._extrinsics_tf_by_cam[head_name]
             ):
                 raise ValueError(
                     "color, calibration, or extrinsics are unavailable"
                 )
-            color = self._colors[-1]
+            color = head_colors[-1]
             depth = nearest_timed_value(
-                self._depths,
+                self._depths_by_cam[head_name],
                 color.timestamp_ns,
                 50_000_000,
                 stream_name="depth",
@@ -331,23 +426,41 @@ class ObservationBuffer:
                 20_000_000,
                 stream_name="joints",
             )
-            if self._extrinsics_transform is not None:
-                waist = tuple(
-                    float(joints.value[index]) for index in self._waist_indices
+            robot_to_eye = self._resolve_camera_extrinsic(
+                head_name, color.timestamp_ns, joints
+            )
+            extra_cameras: dict[
+                str, tuple[TimedValue, TimedValue, np.ndarray, np.ndarray]
+            ] = {}
+            for cam_profile in self._profile.cameras[1:]:
+                cam_name = cam_profile.column
+                cam_intrinsic = self._intrinsics_by_cam[cam_name]
+                if cam_intrinsic is None:
+                    raise ValueError(f"{cam_name} calibration is unavailable")
+                cam_color = nearest_timed_value(
+                    self._colors_by_cam[cam_name],
+                    color.timestamp_ns,
+                    50_000_000,
+                    stream_name=f"{cam_name}_color",
                 )
-                robot_to_eye = np.linalg.inv(
-                    self._camera.stamped_pose(
-                        self._extrinsics_transform, waist
-                    )
+                cam_depth = nearest_timed_value(
+                    self._depths_by_cam[cam_name],
+                    cam_color.timestamp_ns,
+                    50_000_000,
+                    stream_name=f"{cam_name}_depth",
                 )
-            else:
-                robot_to_eye = self._robot_to_eye_mat.copy()
+                cam_w2c = self._resolve_camera_extrinsic(
+                    cam_name, cam_color.timestamp_ns, joints
+                )
+                extra_cameras[cam_name] = (
+                    cam_color,
+                    cam_depth,
+                    cam_intrinsic.copy(),
+                    cam_w2c,
+                )
             return (
-                color,
-                depth,
-                joints,
-                self._intrinsic_mat.copy(),
-                robot_to_eye,
+                (color, depth, joints, head_intrinsic.copy(), robot_to_eye),
+                extra_cameras,
             )
 
     def latest_joints(self) -> TimedValue:
@@ -373,6 +486,34 @@ def _timestamp_ns(message: Any) -> int:
     return timestamp_ns
 
 
+def _decode_compressed_rgbd(
+    cv2: Any,
+    label: str,
+    color_sample: TimedValue,
+    depth_sample: TimedValue,
+    depth_units_per_meter: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    color_image = cv2.imdecode(
+        np.frombuffer(color_sample.value, dtype=np.uint8), cv2.IMREAD_COLOR
+    )
+    depth_raw = cv2.imdecode(
+        np.frombuffer(depth_sample.value, dtype=np.uint8),
+        cv2.IMREAD_UNCHANGED,
+    )
+    if color_image is None or depth_raw is None:
+        raise ValueError(f"OpenCV could not decode {label} CompressedImage")
+    if (
+        color_image.dtype != np.uint8
+        or color_image.ndim != 3
+        or color_image.shape[2] != 3
+    ):
+        raise ValueError(f"{label} color must decode as uint8 HxWx3")
+    if depth_raw.dtype != np.uint16 or depth_raw.ndim != 2:
+        raise ValueError(f"{label} depth must decode as 16UC1 PNG")
+    depth_m = depth_raw.astype(np.float32) / depth_units_per_meter
+    return color_image, depth_m
+
+
 def _build_request(
     snapshot: tuple[
         TimedValue, TimedValue, TimedValue, np.ndarray, np.ndarray
@@ -382,6 +523,9 @@ def _build_request(
     left_hand_observation: float,
     remaining_actions: np.ndarray | None,
     delay_horizon: int,
+    extra_cameras: (
+        dict[str, tuple[TimedValue, TimedValue, np.ndarray, np.ndarray]] | None
+    ) = None,
 ) -> tuple[dict[str, tuple[str, bytes, str]], dict[str, str]]:
     try:
         import cv2
@@ -390,39 +534,51 @@ def _build_request(
             "opencv-python is required to decode HC-TJ camera messages"
         ) from error
     color, depth, joints, intrinsic, zhi_to_eye = snapshot
-    color_image = cv2.imdecode(
-        np.frombuffer(color.value, dtype=np.uint8), cv2.IMREAD_COLOR
+    color_image, depth_m = _decode_compressed_rgbd(
+        cv2, "head", color, depth, config.depth_units_per_meter
     )
-    depth_raw = cv2.imdecode(
-        np.frombuffer(depth.value, dtype=np.uint8), cv2.IMREAD_UNCHANGED
-    )
-    if color_image is None or depth_raw is None:
-        raise ValueError("OpenCV could not decode CompressedImage")
-    if (
-        color_image.dtype != np.uint8
-        or color_image.ndim != 3
-        or color_image.shape[2] != 3
-    ):
-        raise ValueError("head color must decode as uint8 HxWx3")
-    if depth_raw.dtype != np.uint16 or depth_raw.ndim != 2:
-        raise ValueError("head depth must decode as 16UC1 PNG")
-    depth_m = depth_raw.astype(np.float32) / config.depth_units_per_meter
+    profile = config.robot_profile
     arm_state = np.asarray(joints.value[:14], dtype=np.float32)
-    current_state = np.concatenate(
-        (
-            arm_state[:7],
-            np.asarray([right_hand_observation], dtype=np.float32),
-            arm_state[7:],
-            np.asarray([left_hand_observation], dtype=np.float32),
-        )
+    waist_state = np.asarray(
+        [joints.value[idx] for idx in profile.waist_indices],
+        dtype=np.float32,
     )
-    arrays = {
+    current_parts = [
+        arm_state[:7],
+        np.asarray([right_hand_observation], dtype=np.float32),
+        arm_state[7:],
+        np.asarray([left_hand_observation], dtype=np.float32),
+    ]
+    if profile.predict_waist:
+        current_parts.append(waist_state)
+    current_state = np.concatenate(current_parts)
+    arrays: dict[str, np.ndarray] = {
         "head_color": color_image,
         "head_depth": depth_m,
         "head_intrinsic": intrinsic,
         "zhi_to_eye": zhi_to_eye,
         "current_state": current_state,
     }
+    if profile.unpredicted_fk_joints:
+        arrays["fk_joint_state"] = waist_state
+    if extra_cameras:
+        for cam_name, (
+            cam_color,
+            cam_depth,
+            cam_intrinsic,
+            cam_w2c,
+        ) in extra_cameras.items():
+            c_img, d_m = _decode_compressed_rgbd(
+                cv2,
+                cam_name,
+                cam_color,
+                cam_depth,
+                config.depth_units_per_meter,
+            )
+            arrays[f"{cam_name}_color"] = c_img
+            arrays[f"{cam_name}_depth"] = d_m
+            arrays[f"{cam_name}_intrinsic"] = cam_intrinsic
+            arrays[f"{cam_name}_extrinsic"] = cam_w2c
     if remaining_actions is not None and len(remaining_actions):
         arrays["remaining_actions"] = remaining_actions.astype(np.float32)
     files: dict[str, tuple[str, bytes, str]] = {}
@@ -435,9 +591,13 @@ def _build_request(
             "application/octet-stream",
         )
     form = {
-        "joint_names": json.dumps(HC_TJ_JOINT_NAMES),
+        "joint_names": json.dumps(profile.model_joint_names),
         "instruction": config.instruction,
     }
+    if extra_cameras:
+        form["camera_names"] = json.dumps(
+            [cam.column for cam in profile.cameras]
+        )
     if "remaining_actions" in arrays:
         form["delay_horizon"] = str(delay_horizon)
     return files, form
@@ -483,7 +643,10 @@ def _post_inference(
             raise ValueError(
                 "inference result does not match its execution window"
             )
-    actions = validate_inference_response(payload)
+    actions = validate_inference_response(
+        payload,
+        expected_joint_names=config.robot_profile.model_joint_names,
+    )
     if response_callback is not None:
         response_callback(payload)
         elapsed = time.monotonic() - start
@@ -513,7 +676,6 @@ class _HcTjAsyncNode:
             QoSProfile,
             ReliabilityPolicy,
         )
-        import sensor_msgs.msg as _sensor_msgs_msg
         from sensor_msgs.msg import CompressedImage, JointState
         from std_msgs.msg import String
 
@@ -522,7 +684,6 @@ class _HcTjAsyncNode:
         self._joint_state_type = JointState
         self.config = config
         profile = config.robot_profile
-        camera = profile.cameras[0]
         self.observations = ObservationBuffer(robot_profile=profile)
         lower, upper = load_arm_joint_limits(config.urdf_path)
         arm_velocity = config.max_arm_velocity_rad_s
@@ -634,77 +795,104 @@ class _HcTjAsyncNode:
             return callback
 
         self.create_subscription(
-            CompressedImage,
-            camera.color,
-            guard(
-                lambda msg: self.observations.add_color(
-                    _timestamp_ns(msg), msg.data
-                ),
-                "color",
-            ),
-            latest_best_effort,
-        )
-        self.create_subscription(
-            CompressedImage,
-            camera.depth,
-            guard(
-                lambda msg: self.observations.add_depth(
-                    _timestamp_ns(msg), msg.data
-                ),
-                "depth",
-            ),
-            latest_best_effort,
-        )
-        self.create_subscription(
             JointState,
             profile.joint_state,
             self._on_joints,
             joint_feedback_qos,
         )
-        if camera.calibration_type == CAMERA_INFO:
-            try:
-                from sensor_msgs.msg import CameraInfo
-            except ImportError as error:
-                raise RuntimeError(
-                    f"{CAMERA_INFO} is required for {camera.calibration}"
-                ) from error
+        for index, cam in enumerate(profile.cameras):
+            cam_name = cam.column
+            color_key = "color" if index == 0 else f"{cam_name}_color"
+            depth_key = "depth" if index == 0 else f"{cam_name}_depth"
             self.create_subscription(
-                CameraInfo,
-                camera.calibration,
-                guard(self.observations.set_camera_info),
-                latched,
-            )
-        else:
-            self.create_subscription(
-                String,
-                camera.calibration,
+                CompressedImage,
+                cam.color,
                 guard(
-                    lambda msg: self.observations.set_calibration(msg.data)
+                    lambda msg, c=cam_name: self.observations.add_color(
+                        _timestamp_ns(msg), msg.data, camera=c
+                    ),
+                    color_key,
                 ),
-                latched,
+                latest_best_effort,
             )
-        if camera.extrinsics_type == TRANSFORM_STAMPED:
-            try:
-                from geometry_msgs.msg import TransformStamped
-            except ImportError as error:
-                raise RuntimeError(
-                    f"{TRANSFORM_STAMPED} is required for {camera.extrinsics}"
-                ) from error
             self.create_subscription(
-                TransformStamped,
-                camera.extrinsics,
-                guard(self.observations.set_extrinsics_transform),
-                latched,
-            )
-        else:
-            self.create_subscription(
-                String,
-                camera.extrinsics,
+                CompressedImage,
+                cam.depth,
                 guard(
-                    lambda msg: self.observations.set_extrinsics(msg.data)
+                    lambda msg, c=cam_name: self.observations.add_depth(
+                        _timestamp_ns(msg), msg.data, camera=c
+                    ),
+                    depth_key,
                 ),
-                latched,
+                latest_best_effort,
             )
+            if cam.calibration_type == CAMERA_INFO:
+                try:
+                    from sensor_msgs.msg import CameraInfo
+                except ImportError as error:
+                    raise RuntimeError(
+                        f"{CAMERA_INFO} is required for {cam.calibration}"
+                    ) from error
+                self.create_subscription(
+                    CameraInfo,
+                    cam.calibration,
+                    guard(
+                        lambda msg, c=cam_name: (
+                            self.observations.set_camera_info(msg, camera=c)
+                        )
+                    ),
+                    latched,
+                )
+            else:
+                self.create_subscription(
+                    String,
+                    cam.calibration,
+                    guard(
+                        lambda msg, c=cam_name: (
+                            self.observations.set_calibration(
+                                msg.data, camera=c
+                            )
+                        )
+                    ),
+                    latched,
+                )
+            if cam.extrinsics_type == TRANSFORM_STAMPED:
+                try:
+                    from geometry_msgs.msg import TransformStamped
+                except ImportError as error:
+                    raise RuntimeError(
+                        f"{TRANSFORM_STAMPED} is required for {cam.extrinsics}"
+                    ) from error
+                extrinsics_qos = (
+                    joint_feedback_qos
+                    if cam.effective_extrinsics_tolerance_ns is not None
+                    else latched
+                )
+                self.create_subscription(
+                    TransformStamped,
+                    cam.extrinsics,
+                    guard(
+                        lambda msg, c=cam_name: (
+                            self.observations.set_extrinsics_transform(
+                                msg, camera=c
+                            )
+                        )
+                    ),
+                    extrinsics_qos,
+                )
+            else:
+                self.create_subscription(
+                    String,
+                    cam.extrinsics,
+                    guard(
+                        lambda msg, c=cam_name: (
+                            self.observations.set_extrinsics(
+                                msg.data, camera=c
+                            )
+                        )
+                    ),
+                    latched,
+                )
 
         if config.enable_dagger:
             self.create_subscription(
@@ -939,8 +1127,7 @@ class _HcTjAsyncNode:
         )
         if receive_age > self.config.state_timeout_s:
             raise _FeedbackTimingError(
-                "joint feedback is stale: "
-                + json.dumps(self._feedback_timing)
+                "joint feedback is stale: " + json.dumps(self._feedback_timing)
             )
         if self.config.enable_control and not (
             -0.05 <= age <= self.config.state_timeout_s
@@ -1075,9 +1262,7 @@ class _HcTjAsyncNode:
                         # validate only the instantaneous handoff point.
                         steps = len(trim_elapsed_actions(actions, elapsed))
                         if steps == 0:
-                            self._diagnostic_counts[
-                                "chunk_fully_elapsed"
-                            ] += 1
+                            self._diagnostic_counts["chunk_fully_elapsed"] += 1
                             entry_chunk = actions[-1:]
                             response_index = len(actions) - 1
                         else:
@@ -1094,6 +1279,9 @@ class _HcTjAsyncNode:
                             feedback,
                             first_point_jump_rad=(
                                 self.config.first_point_jump_rad
+                            ),
+                            action_dim=len(
+                                self.config.robot_profile.model_joint_names
                             ),
                         )
                     except ActionDiscontinuityError as error:
@@ -1184,22 +1372,28 @@ class _HcTjAsyncNode:
             self._inference_wait = "configured_request_period"
             return
         try:
-            snapshot = self.observations.synchronized()
+            snapshot, extra_cameras = self.observations.synchronized()
         except ValueError as error:
             self._inference_wait = "observation_sync: " + str(error)
             return
+        observed_items = list(snapshot[:3])
+        for cam_obs in extra_cameras.values():
+            observed_items.extend(cam_obs[:2])
         if allowed and self.config.enable_dagger:
             cutoff = max(self._gate.resume_started, self._replan_cutoff_s)
             if any(
                 item.timestamp_ns <= self._resume_stamp_ns
                 or item.received_monotonic_s <= cutoff
-                for item in snapshot[:3]
+                for item in observed_items
             ):
                 self._inference_wait = "fresh_observation_after_authority"
                 return
-        if (
-            now - snapshot[0].received_monotonic_s
-            > self.config.camera_timeout_s
+        if any(
+            now - item.received_monotonic_s > self.config.camera_timeout_s
+            for item in (
+                snapshot[0],
+                *(cam_obs[0] for cam_obs in extra_cameras.values()),
+            )
         ):
             self._inference_wait = "camera_stale"
             if allowed and self.config.enable_dagger:
@@ -1235,7 +1429,13 @@ class _HcTjAsyncNode:
 
         def run_request() -> tuple[np.ndarray | None, float]:
             files, form = _build_request(
-                snapshot, self.config, right_hand, left_hand, remaining, delay
+                snapshot,
+                self.config,
+                right_hand,
+                left_hand,
+                remaining,
+                delay,
+                extra_cameras,
             )
             form.update(extra_form)
             return self._request_inference(files, form)
@@ -1246,7 +1446,7 @@ class _HcTjAsyncNode:
         else:
             self._future_started = now
             self._future_observed_s = min(
-                item.received_monotonic_s for item in snapshot[:3]
+                item.received_monotonic_s for item in observed_items
             )
             self._future_window = window
             self._future = future
@@ -1343,7 +1543,16 @@ class _HcTjAsyncNode:
                             period,
                             max_step_seconds=max_step_s,
                         )
-                        waist_tail = feedback_sample.value[14:]
+                        if (
+                            self.config.robot_profile.predict_waist
+                            and len(action) > 16
+                        ):
+                            waist_tail = np.asarray(
+                                action[16:], dtype=np.float64
+                            )
+                        else:
+                            # Unpredicted waist joints hold measured feedback.
+                            waist_tail = feedback_sample.value[14:]
                         reset_complete = False
                 if not self._window_allowed(self._control_window):
                     self._sync_control()

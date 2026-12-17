@@ -71,6 +71,11 @@ class MultiArmManipulationInput:
     """A list of past joint states, representing the
     robot's proprioceptive history."""
 
+    fk_joint_state: TENSOR_TYPE | None = None
+    """Optional non-predicted body/waist joint positions used only for
+    ``base_link`` forward kinematics (for example X1L's 4 waist joints when
+    the model predicts 16 arm-and-gripper axes)."""
+
     history_ee_pose: list[TENSOR_TYPE] | None = None
     """A list of past end-effector poses."""
 
@@ -136,6 +141,8 @@ class Struct2Dict:
         assert data.history_joint_state is not None
         input_data["joint_state"] = np.stack(data.history_joint_state)
         input_data["step_index"] = len(data.history_joint_state) - 1
+        if data.fk_joint_state is not None:
+            input_data["fk_joint_state"] = np.asarray(data.fk_joint_state)
 
         if self.load_image:
             assert data.image is not None

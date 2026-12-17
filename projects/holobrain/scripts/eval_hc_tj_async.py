@@ -35,6 +35,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HZ,
     HC_TJ_JOINT_NAMES,
+    X1L_WAIST_JOINT_NAMES,
     arm_actions,
     trim_elapsed_actions,
     validate_inference_response,
@@ -53,7 +54,10 @@ def _upload(name: str, value: np.ndarray) -> tuple[str, bytes, str]:
     return f"{name}.npy", payload.getvalue(), "application/octet-stream"
 
 
-def _request(sample: dict[str, Any]) -> tuple[dict, dict]:
+def _request(
+    sample: dict[str, Any], joint_names: tuple[str, ...]
+) -> tuple[dict, dict]:
+    cam_names = list(sample.get("cam_names", ["head"]))
     arrays = {
         "head_color": np.asarray(sample["imgs"][0], dtype=np.uint8),
         "head_depth": np.asarray(sample["depths"][0], dtype=np.float32),
@@ -63,12 +67,32 @@ def _request(sample: dict[str, Any]) -> tuple[dict, dict]:
             sample["joint_state"][0], dtype=np.float32
         ),
     }
+    if "fk_joint_state" in sample:
+        arrays["fk_joint_state"] = np.asarray(
+            sample["fk_joint_state"], dtype=np.float32
+        )
+    for index, cam_name in enumerate(cam_names[1:], start=1):
+        arrays[f"{cam_name}_color"] = np.asarray(
+            sample["imgs"][index], dtype=np.uint8
+        )
+        arrays[f"{cam_name}_depth"] = np.asarray(
+            sample["depths"][index], dtype=np.float32
+        )
+        arrays[f"{cam_name}_intrinsic"] = np.asarray(
+            sample["intrinsic"][index], dtype=np.float64
+        )
+        arrays[f"{cam_name}_extrinsic"] = np.asarray(
+            sample["T_world2cam"][index], dtype=np.float64
+        )
+    form = {
+        "joint_names": json.dumps(joint_names),
+        "instruction": sample["text"],
+    }
+    if len(cam_names) > 1:
+        form["camera_names"] = json.dumps(cam_names)
     return (
         {name: _upload(name, value) for name, value in arrays.items()},
-        {
-            "joint_names": json.dumps(HC_TJ_JOINT_NAMES),
-            "instruction": sample["text"],
-        },
+        form,
     )
 
 
@@ -100,38 +124,54 @@ def _hand_metrics(
     }
 
 
-def _save_grad_cam(sample, payload, output_dir: Path, sample_index: int) -> dict:
-    """Save the returned spatial map and its overlay on the source RGB image."""
+def _save_grad_cam(
+    sample, payload, output_dir: Path, sample_index: int
+) -> dict:
+    """Save returned spatial map and its overlay on the source RGB image."""
     from PIL import Image
 
     explanation = payload.get("grad_cam")
     if not isinstance(explanation, dict) or "head" not in explanation:
-        raise RuntimeError("Server did not return Grad-CAM; restart the updated server")
+        raise RuntimeError(
+            "Server did not return Grad-CAM; restart the updated server"
+        )
     heatmap = np.asarray(explanation["head"], dtype=np.float32)
-    if (heatmap.ndim != 2 or not heatmap.size
-            or not np.isfinite(heatmap).all()
-            or heatmap.min() < 0 or heatmap.max() > 1):
+    if (
+        heatmap.ndim != 2
+        or not heatmap.size
+        or not np.isfinite(heatmap).all()
+        or heatmap.min() < 0
+        or heatmap.max() > 1
+    ):
         raise ValueError("Server returned an invalid Grad-CAM heatmap")
     rgb = np.asarray(sample["imgs"][0], dtype=np.uint8)
     original = Image.fromarray(rgb)
     resized = np.asarray(
-        Image.fromarray(heatmap).resize(original.size, Image.Resampling.BILINEAR)
+        Image.fromarray(heatmap).resize(
+            original.size, Image.Resampling.BILINEAR
+        )
     )
     # Red/yellow highlights with opacity proportional to positive attribution.
     color = np.zeros_like(rgb, dtype=np.float32)
     color[..., 0] = 255
     color[..., 1] = 255 * (1 - resized)
     alpha = 0.6 * resized[..., None]
-    overlay = np.clip(rgb * (1 - alpha) + color * alpha, 0, 255).astype(np.uint8)
+    overlay = np.clip(rgb * (1 - alpha) + color * alpha, 0, 255).astype(
+        np.uint8
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = output_dir / f"sample_{sample_index:06d}_head"
     original.save(f"{stem}_rgb.png")
     Image.fromarray(overlay).save(f"{stem}_grad_cam.png")
     np.save(f"{stem}_grad_cam.npy", heatmap, allow_pickle=False)
-    metadata = {key: value for key, value in explanation.items() if key != "head"}
+    metadata = {
+        key: value for key, value in explanation.items() if key != "head"
+    }
     metadata.update(
-        overlay=f"{stem}_grad_cam.png", heatmap=f"{stem}_grad_cam.npy",
-        original=f"{stem}_rgb.png", empty=bool(not heatmap.any()),
+        overlay=f"{stem}_grad_cam.png",
+        heatmap=f"{stem}_grad_cam.npy",
+        original=f"{stem}_rgb.png",
+        empty=bool(not heatmap.any()),
     )
     Path(f"{stem}_grad_cam.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -151,17 +191,30 @@ def evaluate_hc_tj_inference_server(
     """Call v1 and report protocol, accuracy, and latency metrics."""
     from robo_orchard_lab.dataset.hc_tj import HcTjRODataset
 
-    if grad_cam_dir is None and (grad_cam_joint is not None or grad_cam_step is not None):
+    if grad_cam_dir is None and (
+        grad_cam_joint is not None or grad_cam_step is not None
+    ):
         raise ValueError("Grad-CAM selectors require grad_cam_dir")
     if not (dataset_path / "state.json").is_file():
         raise FileNotFoundError(f"converted dataset not found: {dataset_path}")
+    dataset_info = json.loads(
+        (dataset_path / "dataset_info.json").read_text(encoding="utf-8")
+    )
+    features = dataset_info.get("features", {})
+    is_x1l = "left_wrist" in features and "right_wrist" in features
+    joint_names = HC_TJ_JOINT_NAMES
     dataset = HcTjRODataset(
-        paths=[str(dataset_path)], hist_steps=1, pred_steps=64, transforms=None
+        paths=[str(dataset_path)],
+        hist_steps=1,
+        pred_steps=64,
+        joint_names=joint_names,
+        fk_joint_names=X1L_WAIST_JOINT_NAMES if is_x1l else (),
+        transforms=None,
     )
     reports = []
     for sample_index in sample_indices:
         sample = dataset[sample_index]
-        files, form = _request(sample)
+        files, form = _request(sample, joint_names)
         if grad_cam_dir is not None:
             form["grad_cam"] = "true"
             if grad_cam_joint is not None:
@@ -178,10 +231,13 @@ def evaluate_hc_tj_inference_server(
                 f"server returned HTTP {response.status_code}: {response.text}"
             )
         payload = response.json()
-        prediction = validate_inference_response(payload)
+        prediction = validate_inference_response(
+            payload, expected_joint_names=joint_names
+        )
         visualization = (
             _save_grad_cam(sample, payload, grad_cam_dir, sample_index)
-            if grad_cam_dir is not None else None
+            if grad_cam_dir is not None
+            else None
         )
         target = np.asarray(
             sample["master_joint_state"][1 : 1 + len(prediction)],
@@ -196,11 +252,15 @@ def evaluate_hc_tj_inference_server(
         reports.append(
             {
                 "sample_index": sample_index,
-                **({"grad_cam": visualization} if visualization is not None else {}),
+                **(
+                    {"grad_cam": visualization}
+                    if visualization is not None
+                    else {}
+                ),
                 "protocol": {
                     "shape": list(prediction.shape),
                     "joint_order_ok": tuple(payload["joint_names"])
-                    == HC_TJ_JOINT_NAMES,
+                    == joint_names,
                     "finite": bool(np.all(np.isfinite(prediction))),
                     "action_min": float(prediction.min()),
                     "action_max": float(prediction.max()),
@@ -230,11 +290,27 @@ def main() -> None:
     )
     parser.add_argument("--sample-index", type=int, action="append")
     parser.add_argument("--timeout-seconds", type=float, default=300)
-    parser.add_argument("--grad-cam-dir", type=Path, help="Enable Grad-CAM and save RGB/overlay/NPY files here")
-    parser.add_argument("--grad-cam-joint", type=int, choices=range(16), help="Explain one joint (zero-based); default: all joints")
-    parser.add_argument("--grad-cam-step", type=int, choices=range(64), help="Explain one action step (zero-based); default: all steps")
+    parser.add_argument(
+        "--grad-cam-dir",
+        type=Path,
+        help="Enable Grad-CAM and save RGB/overlay/NPY files here",
+    )
+    parser.add_argument(
+        "--grad-cam-joint",
+        type=int,
+        choices=range(16),
+        help="Explain one joint (zero-based); default: all joints",
+    )
+    parser.add_argument(
+        "--grad-cam-step",
+        type=int,
+        choices=range(64),
+        help="Explain one action step (zero-based); default: all steps",
+    )
     args = parser.parse_args()
-    if args.grad_cam_dir is None and (args.grad_cam_joint is not None or args.grad_cam_step is not None):
+    if args.grad_cam_dir is None and (
+        args.grad_cam_joint is not None or args.grad_cam_step is not None
+    ):
         parser.error("--grad-cam-joint/step require --grad-cam-dir")
     evaluate_hc_tj_inference_server(
         args.server_url,

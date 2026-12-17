@@ -54,8 +54,9 @@ def apply_dataset_register():
     import config_agibot_geniesim_dataset  # noqa: F401
     import config_agilex_ro_dataset  # noqa: F401
     import config_hc_tj_ro_dataset  # noqa: F401
-    import config_robotwin_dataset  # noqa: F401
     import config_hc_tj_task_progress_dataset  # noqa: F401
+    import config_robotwin_dataset  # noqa: F401
+    import config_x1l_dataset  # noqa: F401
 
     REGISTERED = True
 
@@ -99,9 +100,11 @@ def build_validation_dataset(config, lazy_init=False):
         return dataset
 
 
-def build_processors(config,**kwargs):
+def build_processors(config, **kwargs):
     apply_dataset_register()
     processors = {}
     for build_func in PROCESSOR_BUILD_FUNCS:
-        processors.update(build_func(config, config["deploy_datasets"], **kwargs))
+        processors.update(
+            build_func(config, config["deploy_datasets"], **kwargs)
+        )
     return processors

@@ -35,6 +35,9 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     CONTROL_JOINT_NAMES,
     HAND_BINARY_JOINT_NAME,
     HC_TJ_JOINT_NAMES as HOLOBRAIN_JOINT_NAMES,
+    X1L_JOINT_NAMES,
+    X1L_WAIST_JOINT_NAMES,
+    camera_to_base_transform,
     gripper_hand_command,
     hand_command_with_binary,
     x1_camera_to_zhi_transform,
@@ -42,13 +45,19 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
 
 __all__ = [
     "ARM_JOINT_NAMES",
+    "CONFIG_ROBOT_PROFILES",
     "CameraProfile",
     "DEFAULT_X1_JOINT_POSITIONS",
     "HOLOBRAIN_JOINT_NAMES",
     "HandCommandMode",
     "LIVE_ROBOT_PROFILES",
-    "RobotProfile",
     "ROBOT_PROFILES",
+    "RobotProfile",
+    "X1L_20DOF",
+    "X1L_20DOF_REAL",
+    "X1L_JOINT_NAMES",
+    "X1L_REAL",
+    "X1L_WAIST_JOINT_NAMES",
     "X1_REAL",
     "resolve_profile",
 ]
@@ -57,7 +66,7 @@ CAMERA_INFO = "sensor_msgs/msg/CameraInfo"
 TRANSFORM_STAMPED = "geometry_msgs/msg/TransformStamped"
 
 _X1_WAIST_JOINTS = ("leg_1", "leg_2", "zhi")
-_X1L_WAIST_JOINTS = ("JGJ_Joint", "QGJ_Joint", "QG_Joint", "YGJ_Joint")
+_X1L_WAIST_LINKS = ("JGJ_Link", "QGJ_Link", "YGJ_Link", "QG_Link")
 _X1_SOURCE_ORDER = CONTROL_JOINT_NAMES
 _HEAD_CAMERA_INFO = "/observation/cameras/head/camera_info"
 _ASSETS = _REPO_ROOT / "hc_assets"
@@ -104,12 +113,13 @@ class CameraProfile:
     """Map one aligned RGB-D camera to its columns and recorded TF edge.
 
     The calibration JSON identifies the sensor by frame_id. The extrinsics
-    JSON identifies its mechanical frame by pose_child. A finite calibration
-    tolerance selects per-image samples. None requires episode-wide constants.
-    json_fallback describes independently upgraded intrinsic and pose streams.
-    When both intrinsic topics exist the primary one takes precedence.
-    stamped_pose maps a ROS transform and optional measured waist positions
-    to a 4x4 matrix from camera coordinates to the robot reference frame.
+    JSON identifies its mechanical frame by pose_child. Finite calibration or
+    extrinsics tolerances select per-image samples; None requires episode-wide
+    constants. json_fallback describes independently upgraded intrinsic and
+    pose streams. When both intrinsic topics exist the primary one takes
+    precedence. stamped_pose maps a ROS transform and optional measured waist
+    positions to a 4x4 matrix from camera coordinates to the robot reference
+    frame.
     """
 
     column: str
@@ -120,12 +130,20 @@ class CameraProfile:
     calibration: str
     extrinsics: str
     calibration_tolerance_ns: int | None = None
+    extrinsics_tolerance_ns: int | None = None
     stored_topics: tuple[str, str] | None = None
     calibration_type: str = "std_msgs/msg/String"
     stamped_pose: (
         Callable[[Any, tuple[float, ...] | None], np.ndarray] | None
     ) = None
     json_fallback: CameraProfile | None = None
+
+    @property
+    def effective_extrinsics_tolerance_ns(self) -> int | None:
+        """Return the per-image extrinsics tolerance, or None when static."""
+        if self.extrinsics_tolerance_ns is not None:
+            return self.extrinsics_tolerance_ns
+        return self.calibration_tolerance_ns
 
     @property
     def extrinsics_type(self) -> str:
@@ -150,12 +168,16 @@ class RobotProfile:
     """Declare a robot topic layout. The first camera anchors frame time.
 
     State/action orders enforce exact legacy layouts when given. Otherwise
-    select the fourteen arm joints by name. Hand topic names are ordered
-    right, left to match the two binary channels of the output. A binary hand
-    joint can supply the output when the side-specific joint is absent.
-    waist_joints are the measured FK inputs for poses recorded in waist_parent.
-    finger_links lists end-effector URDF links per arm, right then left.
-    auxiliary_topics may coexist with the required streams and are not read.
+    select the fourteen arm joints (plus ``recorded_waist_joints`` when
+    configured) by name. Hand topic names are ordered right, left to match the
+    two binary channels of the output. A binary hand joint can supply the
+    output when the side-specific joint is absent. ``waist_joints`` are the
+    measured FK inputs for poses recorded in ``waist_parent`` (used by X1 to
+    project ``base_link`` head extrinsics into ``zhi_Link``) or for
+    ``base_link`` forward kinematics on X1L. ``predict_waist`` selects whether
+    the model additionally predicts ``waist_joints`` (20-DOF on X1L) instead
+    of holding their measured posture (16-DOF default). ``finger_links`` lists
+    end-effector URDF links per arm, right then left.
     """
 
     name: str
@@ -176,6 +198,10 @@ class RobotProfile:
     binary_hand_joint: str | None = None
     continuous_hand_joint: str | None = None
     waist_joints: tuple[str, ...] = ()
+    waist_links: tuple[str, ...] = ()
+    waist_torso_link: str | None = None
+    record_waist_in_dataset: bool = False
+    predict_waist: bool = False
     waist_parent: str | None = None
     auxiliary_topics: tuple[str, ...] = ()
     ownership_topic: str = "/status/control/ownership"
@@ -190,6 +216,30 @@ class RobotProfile:
         ("R_ban_Link",),
         ("L_ban_Link",),
     )
+
+    @property
+    def recorded_waist_joints(self) -> tuple[str, ...]:
+        """Extra waist joints stored in RODataset ``joints``/``actions``."""
+        return self.waist_joints if self.record_waist_in_dataset else ()
+
+    @property
+    def dataset_joint_names(self) -> tuple[str, ...]:
+        """Ordered joint names persisted in RODataset ``BatchJointsState``."""
+        return (*HOLOBRAIN_JOINT_NAMES, *self.recorded_waist_joints)
+
+    @property
+    def model_joint_names(self) -> tuple[str, ...]:
+        """Ordered joint names consumed and predicted by HoloBrain."""
+        if self.predict_waist:
+            return (*HOLOBRAIN_JOINT_NAMES, *self.waist_joints)
+        return HOLOBRAIN_JOINT_NAMES
+
+    @property
+    def unpredicted_fk_joints(self) -> tuple[str, ...]:
+        """Waist joints needed for ``base_link`` FK when not predicted."""
+        if not self.predict_waist and self.waist_torso_link is not None:
+            return self.waist_joints
+        return ()
 
     @property
     def command_topics(self) -> tuple[str, str, str]:
@@ -230,7 +280,7 @@ class RobotProfile:
         return topics
 
 
-def _observation_camera(column: str, *, dynamic: bool) -> CameraProfile:
+def _observation_camera(column: str) -> CameraProfile:
     prefix = f"/observation/cameras/{column}"
     return CameraProfile(
         column=column,
@@ -240,7 +290,6 @@ def _observation_camera(column: str, *, dynamic: bool) -> CameraProfile:
         depth=f"{prefix}/depth/compressed",
         calibration=f"{prefix}/calibration",
         extrinsics=f"{prefix}/extrinsics",
-        calibration_tolerance_ns=20_000_000 if dynamic else None,
     )
 
 
@@ -261,7 +310,7 @@ X1_OLD = RobotProfile(
     reference_frame="zhi_Link",
     cameras=(
         replace(
-            _observation_camera("head", dynamic=False),
+            _observation_camera("head"),
             stored_topics=_IO_HEAD.output_topics,
         ),
     ),
@@ -288,32 +337,67 @@ X1_IO = replace(
     continuous_hand_joint=None,
     legacy_io_cdr=True,
 )
-X1L = replace(
-    X1_OLD,
-    name="X1L",
-    robot_name="X1L",
-    urdf=_ASSETS / "X1L.SLDASM/urdf/X1L.SLDASM.urdf",
-    reference_frame="QG_Link",
-    auxiliary_topics=(_HEAD_CAMERA_INFO,),
-    cameras=tuple(
-        _observation_camera(column, dynamic=True)
-        for column in ("head", "left_wrist", "right_wrist")
-    ),
-    state_order=None,
-    control_joints=ARM_JOINT_NAMES + _X1L_WAIST_JOINTS,
-    default_joint_positions=None,
-    hand_command_mode=HandCommandMode.GRIPPER_WITH_BINARY,
-    finger_links=(("TCP_Link_R",), ("TCP_Link_L",)),
-)
 
 
 def _x1_camera_to_robot(
     message: Any, waist_positions: tuple[float, ...] | None
 ) -> np.ndarray:
     """Map head camera coordinates into zhi_Link using the measured waist."""
-    return x1_camera_to_zhi_transform(
-        message, waist_positions=waist_positions
+    return x1_camera_to_zhi_transform(message, waist_positions=waist_positions)
+
+
+def _x1l_camera_to_robot(
+    message: Any, waist_positions: tuple[float, ...] | None
+) -> np.ndarray:
+    """Map X1L camera optical coordinates directly into ``base_link``."""
+    del waist_positions
+    return camera_to_base_transform(message)
+
+
+def _x1l_camera(column: str) -> CameraProfile:
+    prefix = f"/observation/cameras/{column}"
+    return CameraProfile(
+        column=column,
+        frame_id="eye" if column == "head" else column,
+        pose_child=f"camera_{column}",
+        color=f"{prefix}/color/compressed",
+        depth=f"{prefix}/depth/compressed",
+        calibration=f"{prefix}/camera_info",
+        extrinsics=f"{prefix}/extrinsics",
+        calibration_type=CAMERA_INFO,
+        # CameraInfo intrinsics are static per episode; extrinsics move.
+        calibration_tolerance_ns=None,
+        extrinsics_tolerance_ns=20_000_000,
+        stamped_pose=_x1l_camera_to_robot,
     )
+
+
+X1L = replace(
+    X1_OLD,
+    name="X1L",
+    robot_name="X1L",
+    urdf=_ASSETS / "x1l/urdf/x1l.urdf",
+    reference_frame="base_link",
+    cameras=tuple(
+        _x1l_camera(column) for column in ("head", "left_wrist", "right_wrist")
+    ),
+    state_order=None,
+    waist_joints=X1L_WAIST_JOINT_NAMES,
+    waist_links=_X1L_WAIST_LINKS,
+    waist_torso_link="QG_Link",
+    record_waist_in_dataset=True,
+    predict_waist=False,
+    waist_parent=None,
+    control_joints=ARM_JOINT_NAMES + X1L_WAIST_JOINT_NAMES,
+    default_joint_positions=None,
+    hand_command_mode=HandCommandMode.FINGERS_WITH_BINARY,
+    finger_links=(("TCP_Link_R",), ("TCP_Link_L",)),
+)
+X1L_20DOF = replace(
+    X1L,
+    name="X1L_20DOF",
+    predict_waist=True,
+)
 
 
 _OLD_HEAD = X1_OLD.cameras[0]
@@ -332,6 +416,7 @@ X1 = replace(
     waist_parent="base_link",
 )
 ROBOT_PROFILES = {p.name: p for p in (X1_IO, X1_OLD, X1, X1L)}
+CONFIG_ROBOT_PROFILES = {**ROBOT_PROFILES, X1L_20DOF.name: X1L_20DOF}
 
 X1_REAL = replace(
     X1,
@@ -340,7 +425,19 @@ X1_REAL = replace(
     right_hand="/hc_teleop/joint_cmd_finger_right",
     left_hand="/hc_teleop/joint_cmd_finger_left",
 )
-LIVE_ROBOT_PROFILES = {X1_REAL.name: X1_REAL}
+X1L_REAL = replace(
+    X1L,
+    name="X1L_REAL",
+    joint_command="/hc_teleop/joint_cmd",
+    right_hand="/hc_teleop/joint_cmd_finger_right",
+    left_hand="/hc_teleop/joint_cmd_finger_left",
+)
+X1L_20DOF_REAL = replace(
+    X1L_REAL,
+    name="X1L_20DOF_REAL",
+    predict_waist=True,
+)
+LIVE_ROBOT_PROFILES = {p.name: p for p in (X1_REAL, X1L_REAL, X1L_20DOF_REAL)}
 
 
 def resolve_profile(
@@ -377,14 +474,22 @@ def resolve_profile(
                 if camera.calibration in topic_types:
                     ignored.add(old.calibration)
                 elif old.calibration in topic_types:
+                    ignored.add(camera.calibration)
                     camera = replace(
                         camera,
                         calibration=old.calibration,
                         calibration_type=old.calibration_type,
+                        calibration_tolerance_ns=old.calibration_tolerance_ns,
                     )
                     fallbacks += 1
                 if topic_types.get(camera.extrinsics) == {old.extrinsics_type}:
-                    camera = replace(camera, stamped_pose=old.stamped_pose)
+                    camera = replace(
+                        camera,
+                        stamped_pose=old.stamped_pose,
+                        extrinsics_tolerance_ns=(
+                            old.effective_extrinsics_tolerance_ns
+                        ),
+                    )
                     fallbacks += 1
             cameras.append(camera)
         bound = replace(profile, cameras=tuple(cameras))

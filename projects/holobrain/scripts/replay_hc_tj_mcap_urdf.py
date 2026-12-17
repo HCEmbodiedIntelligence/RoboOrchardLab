@@ -50,7 +50,7 @@ if str(_CONFIG_DIR) not in sys.path:
 # Importing hc_tj_mcap_profiles puts the repository root on sys.path.
 from hc_tj_mcap_profiles import (  # noqa: E402
     ARM_JOINT_NAMES,
-    ROBOT_PROFILES,
+    CONFIG_ROBOT_PROFILES,
     RobotProfile,
 )
 
@@ -156,8 +156,13 @@ def _resolve_dataset(dataset: str) -> DatasetSpec:
     # Config modules need torch/pytorch_kinematics, so import them lazily.
     import config_hc_tj_ro_dataset as ro_config
     import config_hc_tj_task_progress_dataset as progress_config
+    import config_x1l_dataset as x1l_config
 
-    registry = {**ro_config.dataset_config, **progress_config.dataset_config}
+    registry = {
+        **ro_config.dataset_config,
+        **progress_config.dataset_config,
+        **x1l_config.dataset_config,
+    }
     if dataset not in registry:
         raise ValueError(
             f"Unknown dataset {dataset!r}; available: {sorted(registry)}"
@@ -166,11 +171,12 @@ def _resolve_dataset(dataset: str) -> DatasetSpec:
     paths = ro_config._expand_ro_data_paths(entry["data_paths"])
     if not paths:
         raise FileNotFoundError(f"No RODataset under {entry['data_paths']}")
-    return DatasetSpec(
-        paths,
-        ROBOT_PROFILES[entry["robot_type"]],
-        tuple(entry["joint_names"]),
+    profile = CONFIG_ROBOT_PROFILES[entry["robot_type"]]
+    replay_joints = (
+        *tuple(entry["joint_names"]),
+        *tuple(entry.get("fk_joint_names", ())),
     )
+    return DatasetSpec(paths, profile, replay_joints)
 
 
 def _load_episode(
@@ -279,8 +285,12 @@ def _urdf_config_fn(
             )
             if name not in ARM_JOINT_NAMES
         }
-    arms = [name for name in joint_names if name in ARM_JOINT_NAMES]
-    missing = (set(arms) | fixed.keys()) - actuated
+    body_joints = [
+        name
+        for name in joint_names
+        if name in ARM_JOINT_NAMES or name in profile.waist_joints
+    ]
+    missing = (set(body_joints) | fixed.keys()) - actuated
     if missing:
         raise ValueError(f"URDF is missing replay joints: {sorted(missing)}")
     hands = [
@@ -307,7 +317,7 @@ def _urdf_config_fn(
 
     def to_config(position: np.ndarray) -> dict[str, float]:
         values = dict(zip(joint_names, position.tolist(), strict=True))
-        config = {**fixed, **{name: values[name] for name in arms}}
+        config = {**fixed, **{name: values[name] for name in body_joints}}
         for side, name in hands:
             config.update(hand_config(side, name, values[name]))
         return config

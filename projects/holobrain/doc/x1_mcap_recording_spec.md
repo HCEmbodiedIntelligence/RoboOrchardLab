@@ -1,30 +1,48 @@
-# HC-TJ（X1 / X1L）遥操作 MCAP 采集规范
+# 具身机器人遥操作 MCAP 采集清单（X1 当前实现）
 
-每个 `.mcap` 文件对应一段遥操作示教（episode）。下表以 `convert_hc_tj_mcap.py` 与 `hc_tj_mcap_profiles.py` 的实际校验契约为准。
+每个 X1 MCAP 对应一段遥操作示教（episode）。当前 X1 默认配置（`HC-teleop-robotic/adapters/robots/x1/middleware.yaml`）共勾选录制 **22 个标准 ROS 2 话题**；其余底盘、腰部、分部件及底层控制话题均保留在系统中用于实时监控，默认不写入 MCAP。
 
-## 1. 必需 ROS 2 话题清单
+## 一、默认录制进 MCAP 的 22 个话题
 
-转换器要求所选机型配置的以下必需话题**全部存在且每路至少包含 1 条消息**：
+| 主题名称（Topic） | 对应的 ROS 消息类型 | QoS / 频率 | 备注 |
+| --- | --- | --- | --- |
+| `/observation/joint_states` | `sensor_msgs/msg/JointState` | `reliable` / ~100 Hz | **机器人实测关节状态。** `name` 固定为 17 个关节：`Joint1_R`~`Joint7_R`、`Joint1_L`~`Joint7_L`、`leg_1`、`leg_2`、`zhi`（弧度）。同步推送 WebSocket（20 Hz）供 Dashboard 监控。 |
+| `/observation/left_arm/pose` | `geometry_msgs/msg/PoseStamped` | `reliable` / ~100 Hz | **左臂末端实际位姿。** 由 `DatasetTopics` 基于 X1 URDF 正运动学计算，`header.frame_id = "base_link"`，末端连杆为 `io_teleop_ee_link_left`。 |
+| `/observation/right_arm/pose` | `geometry_msgs/msg/PoseStamped` | `reliable` / ~100 Hz | **右臂末端实际位姿。** 由 `DatasetTopics` 基于 X1 URDF 正运动学计算，`header.frame_id = "base_link"`，末端连杆为 `io_teleop_ee_link_right`。 |
+| `/observation/left_arm/twist` | `geometry_msgs/msg/TwistStamped` | `reliable` / ~100 Hz | **左臂末端实际线速度与角速度。** 基于 URDF 几何雅可比与关节速度计算（缺失关节速度时用差分补齐），`header.frame_id = "base_link"`。 |
+| `/observation/right_arm/twist` | `geometry_msgs/msg/TwistStamped` | `reliable` / ~100 Hz | **右臂末端实际线速度与角速度。** `header.frame_id = "base_link"`，计算方式同左臂。 |
+| `/action/left_arm/pose` | `geometry_msgs/msg/PoseStamped` | `reliable` / ~100 Hz | **左臂末端目标位姿。** 由 `/action/joint_states` 经 X1 URDF 正运动学计算，`header.frame_id = "base_link"`。 |
+| `/action/right_arm/pose` | `geometry_msgs/msg/PoseStamped` | `reliable` / ~100 Hz | **右臂末端目标位姿。** `header.frame_id = "base_link"`，计算方式同左臂。 |
+| `/action/joint_states` | `sensor_msgs/msg/JointState` | `reliable` / ~100 Hz | **遥操作下发的整机关节目标。** 与 `/observation/joint_states` 关节命名与顺序一致（不再混入 `R_ban`/`L_ban` 虚拟仿真关节）。同步推送 WebSocket（20 Hz）。 |
+| `/action/right_hand/joint_states` | `sensor_msgs/msg/JointState` | `reliable` / ~10–30 Hz | **右手开合指令。** `name` 仅包含 `["gripper", "gripper_bin"]`：`gripper` 为 `[0.0, 1.0]` 原始连续开合值，`gripper_bin` 为 `0.0`（张开）或 `1.0`（闭合）；不再发送 10 个物理手指关节。同步推送 WebSocket（10 Hz）。 |
+| `/action/left_hand/joint_states` | `sensor_msgs/msg/JointState` | `reliable` / ~10–30 Hz | **左手开合指令。** 格式同右手，仅包含 `["gripper", "gripper_bin"]`。同步推送 WebSocket（10 Hz）。 |
+| `/observation/cameras/head/color/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **头部彩色图。** 640×400，`format` 为 JPEG（质量 80），`data` 为 JPEG 字节流；作为数据转换时间对齐基准。 |
+| `/observation/cameras/head/depth/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **头部深度图。** 640×400，16UC1 无损 PNG（已配准到彩色图坐标系，保留原始深度值）。 |
+| `/observation/cameras/head/camera_info` | `sensor_msgs/msg/CameraInfo` | `reliable` (`transient_local`) | **头部相机内参与畸变参数。** 由 `hc_tj_camera_bridge` 将 `/cameras/eye/param` 转换发布（640×400，`plumb_bob`）。 |
+| `/observation/cameras/head/extrinsics` | `geometry_msgs/msg/TransformStamped` | `reliable` (`transient_local`) / ~100 Hz | **头部相机相对 `base_link` 的动态外参。** `header.frame_id = "base_link"`，`child_frame_id = "camera_head"`，随 `/observation/joint_states` 腰部角度实时通过 URDF FK 更新。 |
+| `/observation/cameras/left_wrist/color/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **左腕彩色图（D405）。** 640×480，JPEG（质量 80）。注：机载 `d405_stereo.yaml` 默认关闭，需开启并带 `d405:=true` 启动才有流。 |
+| `/observation/cameras/left_wrist/depth/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **左腕深度图（D405）。** 640×480，16UC1 PNG，采集节点内已执行 `rs2::align(RS2_STREAM_COLOR)` 配准到彩色图。 |
+| `/observation/cameras/left_wrist/camera_info` | `sensor_msgs/msg/CameraInfo` | `reliable` / 30 Hz | **左腕相机内参与畸变参数。** 与彩色图同分辨率及内参。 |
+| `/observation/cameras/left_wrist/extrinsics` | `geometry_msgs/msg/TransformStamped` | `reliable` (`transient_local`) / ~100 Hz | **左腕相机相对 `base_link` 的动态外参。** `header.frame_id = "base_link"`，`child_frame_id = "left_wrist_color_optical_frame"`，由 URDF 链计算（法兰到相机安装偏置 `left_flange_to_wrist_camera_xyz_rpy` 当前默认全 0，实机标定后填入 `cameras.yaml`）。 |
+| `/observation/cameras/right_wrist/color/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **右腕彩色图（D405）。** 640×480，JPEG（质量 80），启动条件同左腕。 |
+| `/observation/cameras/right_wrist/depth/compressed` | `sensor_msgs/msg/CompressedImage` | `best_effort` / 30 Hz | **右腕深度图（D405）。** 640×480，16UC1 PNG，已配准到彩色图。 |
+| `/observation/cameras/right_wrist/camera_info` | `sensor_msgs/msg/CameraInfo` | `reliable` / 30 Hz | **右腕相机内参与畸变参数。** |
+| `/observation/cameras/right_wrist/extrinsics` | `geometry_msgs/msg/TransformStamped` | `reliable` (`transient_local`) / ~100 Hz | **右腕相机相对 `base_link` 的动态外参。** `header.frame_id = "base_link"`，`child_frame_id = "right_wrist_color_optical_frame"`（`right_flange_to_wrist_camera_xyz_rpy` 实机标定后填入 `cameras.yaml`）。 |
 
-| 话题名称 | ROS 2 消息类型 | `X1`（单头相机） | `X1L`（头 + 双腕三相机） | 格式与内容要求 |
-| :--- | :--- | :---: | :---: | :--- |
-| `/observation/joint_states` | `sensor_msgs/msg/JointState` | 必需 | 必需 | **实测关节状态（弧度）**。<br>• `X1`：`name` 必须严格按固定 17 轴顺序排列：`Joint1_R..Joint7_R, Joint1_L..Joint7_L, leg_1, leg_2, zhi`。<br>• `X1L`：须包含双臂 14 轴（`Joint1_R..7_R, Joint1_L..7_L`），允许包含躯干 4 轴（`JGJ_Joint, QGJ_Joint, QG_Joint, YGJ_Joint`），按名称提取。 |
-| `/action/joint_states` | `sensor_msgs/msg/JointState` | 必需 | 必需 | **遥操作关节目标（弧度）**。须包含双臂 14 轴 `Joint1_R..7_R, Joint1_L..7_L`（躯干关节可省略），按名称提取。 |
-| `/action/right_hand/joint_states`<br>`/action/left_hand/joint_states` | `sensor_msgs/msg/JointState` | 必需 | 必需 | **右/左手开合指令**。`name` 中须包含二值字段 `R_ban` / `L_ban` 或 `gripper_bin`（值只能是精确的 `0.0` 张开 或 `1.0` 闭合）；若同时携带连续字段 `gripper`，其值须在 `[0.0, 1.0]` 内。其他手指关节可并存。 |
-| `/observation/cameras/<cam>/color/compressed` | `sensor_msgs/msg/CompressedImage` | `<cam>=head` | `<cam>∈{head, left_wrist, right_wrist}` | **彩色图像**。`format` 含 `jpeg`/`jpg`，`data` 为合法 JPEG 字节流。头部彩色图时间戳作为整帧同步锚点。 |
-| `/observation/cameras/<cam>/depth/compressed` | `sensor_msgs/msg/CompressedImage` | `<cam>=head` | `<cam>∈{head, left_wrist, right_wrist}` | **对齐深度图**。`format` 含 `png`，解码后须为单通道 `uint16`（`16UC1`，单位毫米），且在采集端已配准到本路 RGB 分辨率。 |
-| `/observation/cameras/<cam>/camera_info`<br>*或* `.../calibration` | `sensor_msgs/msg/CameraInfo`<br>*或* `std_msgs/msg/String` | `head` 优先 `camera_info`（兼容 JSON `calibration`） | 三路均使用 `.../calibration` (`String` JSON) | **相机内参**。JSON 格式须符合 `hc_camera_calibration/v1`（`camera` 标识：头部为 `"eye"`，双腕分别为 `"left_wrist"`、`"right_wrist"`；RGB 与深度分辨率须一致）。`X1L` 若同时录了头部 `camera_info` 会作为辅助话题自动忽略。 |
-| `/observation/cameras/<cam>/extrinsics` | `geometry_msgs/msg/TransformStamped` (`X1`)<br>*或* `std_msgs/msg/String` (`X1`/`X1L`) | `head` 支持 `TransformStamped`（`frame_id` 为 `base_link` 或 `zhi_Link`）或 JSON | 三路均使用 `std_msgs/msg/String` JSON | **相机外参**。<br>• `X1` `TransformStamped`：描述相机在 `base_link`（转换器结合实测腰部 3 轴角转至 `zhi_Link`）或 `zhi_Link` 下的位姿。<br>• JSON 格式须符合 `hc_robot_camera_extrinsics/v1`：`X1` 的 `common_frame` 为 `"zhi_Link"`（`child_frame="camera_head"`）；`X1L` 的 `common_frame` 为 `"QG_Link"`（三路 `child_frame` 分别为 `"camera_head"`、`"camera_left_wrist"`、`"camera_right_wrist"`）。 |
+---
 
-> [!NOTE]
-> 笛卡尔末端位姿/速度话题（如 `/observation/{left,right}_arm/{pose,twist}`、`/action/{left,right}_arm/pose`）**不属于** HoloBrain 转换器读取范围，录包中若包含会被安全忽略。历史 `X1_io`（`io_teleop/*`）录制兼容规则见 `../../.know/hc_tj_mcap_converter_design.md`。
+## 二、保留监控但默认不勾选录制的话题（不写入 MCAP）
 
-## 2. 数组合法性与时钟同步要求
+为了确保机器人上所有可控/可观测数据在 Dashboard 与 WebSocket 中都可实时查看频率与数值，同时不污染 MCAP 体积，以下话题默认**不进 MCAP**：
 
-- **`JointState` 数组约束**：每条消息的 `name` 不得重名且所有数值有限（无 `NaN`/`Inf`）；`position` 必填且与 `name` 等长；`velocity` 和 `effort` 可留空 `[]`，若非空则长度必须与 `name` 一致。转换器将手部二值状态同时写入输出数据集的 `joints` 与 `actions`。
-- **统一时基与同步容差**：所有带 `header.stamp` 的消息须共享同一同步时钟（缺失或非正时转换器回退取 MCAP `log_time`；无 `header` 的 `String` 标定消息取 `log_time`，故 `X1L` 动态标定的 `log_time` 必须与图像 `header.stamp` 处于同一时基）。
-  - 双臂状态/动作相对头部 RGB：`≤ 20 ms`；
-  - 左右手动作相对头部 RGB：`≤ 150 ms`；
-  - `X1L` 双腕 RGB 相对头部 RGB：`≤ 50 ms`；
-  - 各路深度相对本路 RGB：`≤ 50 ms`；
-  - `X1L` 各路内外参相对对应图像：`≤ 20 ms`（发布频率不应低于图像帧率）；`X1` 固定头相机在 `zhi_Link` 下的内外参在整段 episode 内须保持恒定。
+| 分类 | 主题名称（Topic） | 消息类型 | 当前行为 |
+| --- | --- | --- | --- |
+| **系统状态** | `/status/base`、`/status/hardware/ready`、`/status/teleop` | `String` / `Bool` | 仅 `websocket` 监控，不录制 |
+| **底盘** | `/action/base/command` | `std_msgs/msg/Float64MultiArray` | Dashboard 标准表未勾选录制，`websocket`（10 Hz）实时监控 |
+| **底盘** | `/action/base/velocity` | `geometry_msgs/msg/TwistStamped` | Dashboard 自定义表保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **腰部** | `/observation/waist/joint_states`、`/action/waist/joint_states` | `sensor_msgs/msg/JointState` | 对应 `leg_1`、`leg_2`、`zhi`；保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **左右臂分拆** | `/observation/{left,right}_arm/joint_states`、`/action/{left,right}_arm/joint_states` | `sensor_msgs/msg/JointState` | 保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **手部与力控** | `/observation/hands/joint_states`、`/observation/ee_wrenches` | `JointState` / `Float64MultiArray` | 保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **头部与 VR** | `/observation/head/pose`、`/action/head/pose`、`/observation/headset/pose`、`/vrdata` | `PoseStamped` / `String` | 保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **底层控制与求解器** | `/control/joint_cmd`、`/control/vr/joint_states`、`/control/solver/joint_targets`、`/control/solver/ee_targets`、`/action/ee_poses`、`/observation/ee_poses` | `JointState` / `PoseArray` | 保留且未勾选，`websocket`（10 Hz）实时监控 |
+| **历史/可选目录** | `/observation/hands/vibration_feedback`、`/observation/cameras/head/calibration`、`/observation/{left,right}_arm/ee_pose`、`/action/{left,right}_arm/ee_pose`、`/tf` | 各自原类型 | 保留在自定义列表但默认关闭（不监控也不录制） |

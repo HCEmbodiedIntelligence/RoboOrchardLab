@@ -26,14 +26,15 @@ limitations under the License.
 - **源话题**：
   - `X1_io`：`io_teleop/joint_states`、`io_teleop/joint_cmd`（无前导 `/`），双手 `/io_teleop/joint_cmd_finger_{right,left}`，相机 `/io_teleop/camera_head/{color,depth,calibration,extrinsics}`。
   - `X1_old` / `X1` / `X1L`：`/observation/joint_states`、`/action/joint_states`，双手 `/action/{right_hand,left_hand}/joint_states`，相机 `/observation/cameras/<cam>/...`（`X1` 头相机支持 `camera_info` 与 `TransformStamped` `extrinsics`，自动兼容 `X1_old` 的 JSON `calibration` / `extrinsics`）。
-- **16 维关节契约**：`joints` 与 `actions` 列均固定保存为 `Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban`；手部二值状态 `0.0` 表示张开、`1.0` 表示闭合，同时写入 `joints` 和 `actions`。
-- **相机列与参考系**：`X1_io`、`X1_old`、`X1` 输出 `head`、`head_depth`（位姿参考系 `zhi_Link`）；`X1L` 额外输出 `left_wrist`、`left_wrist_depth`、`right_wrist`、`right_wrist_depth`（三路位姿参考系均为 `QG_Link`）。所有深度图须在采集端配准到本路 RGB 分辨率（`16UC1` PNG）。
+- **关节契约**：`X1` 系列 `joints` 与 `actions` 列保存 16 维 `Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban`；`X1L` 额外在尾部保存 4 个腰腿关节 `JGJ_Joint, QGJ_Joint, YGJ_Joint, QG_Joint`（共 20 维，默认训练预测 16 维并用腰腿做 `base_link` FK，也可在 `config_x1l_dataset.py` 中切换 `x1l_20dof` 预测 20 维）。手部二值状态 `0.0` 表示张开、`1.0` 表示闭合，同时写入 `joints` 和 `actions`。
+- **相机列与参考系**：`X1_io`、`X1_old`、`X1` 输出 `head`、`head_depth`（位姿参考系 `zhi_Link`）；`X1L` 额外输出 `left_wrist`、`left_wrist_depth`、`right_wrist`、`right_wrist_depth`（三路位姿参考系均为 `base_link`）。所有深度图须在采集端配准到本路 RGB 分辨率（`16UC1` PNG，单位 1 mm）。
 
 相关文件：
 - `projects/holobrain/scripts/convert_hc_tj_mcap.py`
 - `projects/holobrain/configs/hc_tj_mcap_profiles.py`
 - `robo_orchard_lab/dataset/hc_tj/hc_tj_ro_dataset.py`
 - `projects/holobrain/configs/config_hc_tj_ro_dataset.py`
+- `projects/holobrain/configs/config_x1l_dataset.py`
 - `projects/holobrain/configs/config_holobrain_qwen_hc_tj.py`
 
 ## 2. 环境与路径准备
@@ -78,7 +79,7 @@ python scripts/convert_hc_tj_mcap.py \
 
 关键参数说明：
 - `--robot-type`：可选 `auto`（默认）、`X1_io`、`X1_old`、`X1`、`X1L`。
-- `--urdf`：可选覆盖写入 episode 元数据的 URDF。省略时 `X1` 系列优先读取 `hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf`（不存在时回退 `projects/holobrain/assets/hc_tj_robot.urdf`），`X1L` 默认读取 `hc_assets/X1L.SLDASM/urdf/X1L.SLDASM.urdf`。
+- `--urdf`：可选覆盖写入 episode 元数据的 URDF。省略时 `X1` 系列优先读取 `hc_assets/hc_tj_description/urdf/hc_tj_robot.urdf`（不存在时回退 `projects/holobrain/assets/hc_tj_robot.urdf`），`X1L` 默认读取 `hc_assets/x1l/urdf/x1l.urdf`。
 - `--recover-truncated`：当 MCAP 异常断电缺少尾部 Footer 时，在临时副本中仅恢复已完整写入的顶层 record，不修改源文件。
 - `--force-overwrite`：转换全部成功后通过临时 staging 目录原子替换已存在的输出目录。
 

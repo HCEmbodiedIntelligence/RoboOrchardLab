@@ -17,7 +17,6 @@
 """Compatibility tests for the X1/X1L MCAP & ROS2 deployment spec."""
 
 from __future__ import annotations
-import json
 import sys
 import time
 from dataclasses import dataclass, field, replace
@@ -31,9 +30,13 @@ from scipy.spatial.transform import Rotation
 
 from projects.holobrain.configs.hc_tj_mcap_profiles import (
     DEFAULT_X1_JOINT_POSITIONS,
+    LIVE_ROBOT_PROFILES,
     ROBOT_PROFILES,
     X1,
     X1_REAL,
+    X1L,
+    X1L_20DOF_REAL,
+    X1L_REAL,
     HandCommandMode,
 )
 from projects.holobrain.scripts import hc_tj_async_client as client
@@ -43,16 +46,17 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     LEFT_HAND_JOINT_NAMES,
     RIGHT_HAND_JOINT_NAMES,
     base_to_zhi_transform,
+    camera_to_base_transform,
     gripper_hand_command,
     hand_command,
     hand_command_with_binary,
     parse_camera_info_msg,
-    parse_transform_stamped_extrinsics,
     project_joint_positions,
+    x1_camera_to_zhi_transform,
 )
 from projects.holobrain.scripts.replay_hc_tj_async import _replay_robot_profile
 from projects.holobrain.scripts.simulate_hc_tj_async_e2e import (
-    SimulationState,
+    SimulatedRobot,
 )
 
 
@@ -63,6 +67,7 @@ def _import_convert_hc_tj_mcap():
 
         return module
     except ModuleNotFoundError:
+
         class _Dummy:
             pass
 
@@ -210,23 +215,23 @@ def test_core_base_to_zhi_and_transform_stamped_round_trip() -> None:
     msg_base = _make_transform_stamped(
         "base_link", "camera_head", t_base_to_cam
     )
-    parsed_from_base = parse_transform_stamped_extrinsics(
-        msg_base, waist_positions=waist
+    parsed_from_base = np.linalg.inv(
+        x1_camera_to_zhi_transform(msg_base, waist_positions=waist)
     )
     np.testing.assert_allclose(
         parsed_from_base, np.linalg.inv(t_zhi_to_cam), atol=1e-12
     )
 
     msg_zhi = _make_transform_stamped("zhi_Link", "camera_head", t_zhi_to_cam)
-    parsed_from_zhi = parse_transform_stamped_extrinsics(msg_zhi)
+    parsed_from_zhi = np.linalg.inv(x1_camera_to_zhi_transform(msg_zhi))
     np.testing.assert_allclose(
         parsed_from_zhi, np.linalg.inv(t_zhi_to_cam), atol=1e-12
     )
 
     with pytest.raises(ValueError, match="waist_positions"):
-        parse_transform_stamped_extrinsics(msg_base)
+        x1_camera_to_zhi_transform(msg_base)
     with pytest.raises(ValueError, match="unsupported extrinsics frame_id"):
-        parse_transform_stamped_extrinsics(
+        x1_camera_to_zhi_transform(
             _make_transform_stamped("world", "camera_head", t_zhi_to_cam)
         )
 
@@ -270,7 +275,7 @@ def test_convert_camera_info_and_moving_waist_extrinsics() -> None:
     empty = conv._parse_calibration(_make_camera_info(d=[]), 0, camera)
     np.testing.assert_array_equal(empty.distortion, np.zeros(5))
     with pytest.raises(ValueError, match="changes within the episode"):
-        conv._check_static_camera(
+        conv._check_static_calibration(
             {camera.calibration: [calibration, empty]}, camera
         )
 
@@ -307,16 +312,14 @@ def test_convert_camera_info_and_moving_waist_extrinsics() -> None:
         poses, atol = conv._resolve_stamped_poses(
             extrinsics_samples, joint_states, profile, camera
         )
-        conv._check_static_camera(
-            {
-                camera.calibration: [calibration],
-                camera.extrinsics: poses,
-                camera.color: [],
-                camera.depth: [],
-            },
-            camera,
-            pose_atol=atol,
-        )
+        streams = {
+            camera.calibration: [calibration],
+            camera.extrinsics: poses,
+            camera.color: [],
+            camera.depth: [],
+        }
+        conv._check_static_calibration(streams, camera)
+        conv._check_static_extrinsics(streams, camera, pose_atol=atol)
         return poses
 
     for pose in check_poses():
@@ -528,11 +531,19 @@ def fake_ros(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_live_profile_only_changes_command_topics() -> None:
-    assert X1_REAL.command_topics == (
+    expected_topics = (
         "/hc_teleop/joint_cmd",
         "/hc_teleop/joint_cmd_finger_right",
         "/hc_teleop/joint_cmd_finger_left",
     )
+    assert X1_REAL.command_topics == expected_topics
+    assert X1L_REAL.command_topics == expected_topics
+    assert X1L_20DOF_REAL.command_topics == expected_topics
+    assert set(LIVE_ROBOT_PROFILES) == {
+        "X1_REAL",
+        "X1L_REAL",
+        "X1L_20DOF_REAL",
+    }
     assert (
         replace(
             X1_REAL,
@@ -543,7 +554,18 @@ def test_live_profile_only_changes_command_topics() -> None:
         )
         == X1
     )
+    assert (
+        replace(
+            X1L_REAL,
+            name=X1L.name,
+            joint_command=X1L.joint_command,
+            right_hand=X1L.right_hand,
+            left_hand=X1L.left_hand,
+        )
+        == X1L
+    )
     assert X1_REAL.name not in conv.profiles.ROBOT_PROFILES
+    assert X1L_REAL.name not in conv.profiles.ROBOT_PROFILES
 
 
 def test_client_config_defaults_and_cli_options(
@@ -615,7 +637,9 @@ def test_observation_buffer_camera_info_and_base_link_extrinsics() -> None:
     buf.add_depth(1_000_000_000, b"depth")
     buf.add_joints(1_000_000_000, joints)
 
-    _, _, _, intrinsic, zhi_to_eye = buf.synchronized()
+    head_snap, extra = buf.synchronized()
+    assert extra == {}
+    _, _, _, intrinsic, zhi_to_eye = head_snap
     assert intrinsic[0, 0] == 610.0
     np.testing.assert_allclose(
         zhi_to_eye, np.linalg.inv(t_zhi_to_cam), atol=1e-12
@@ -676,16 +700,22 @@ def test_client_node_binds_profile_and_publishes_finger_targets(
     assert left_msg.name == list(exp_l_names)
     np.testing.assert_allclose(left_msg.position, exp_l_pos)
 
-    simulation = SimulationState(q)
+    simulation = SimulatedRobot(profile)
     simulation.apply_hand_command("right", right_msg)
     simulation.apply_hand_command("left", left_msg)
-    assert simulation.right_hand_closure == pytest.approx(0.85)
-    assert simulation.left_hand_closure == pytest.approx(0.25)
+    _, closures = simulation.snapshot()
+    assert closures["right"] == pytest.approx(0.85)
+    assert closures["left"] == pytest.approx(0.25)
 
 
-def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
+def test_x1l_profile_unordered_joints_base_link_three_cameras_and_hands(
     tmp_path: Path, urdf_file: Path, fake_ros, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+    from io import BytesIO
+
+    import cv2
+
     x1l_urdf = tmp_path / "x1l.urdf"
     x1l_urdf.write_text(urdf_file.read_text())
     x1l_live = replace(
@@ -697,13 +727,13 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
         left_hand="/hc_teleop/x1l/left_hand",
         ownership_topic="/x1l/status/ownership",
     )
-    assert x1l_live.hand_command_mode is HandCommandMode.GRIPPER_WITH_BINARY
+    assert x1l_live.hand_command_mode is HandCommandMode.FINGERS_WITH_BINARY
+    assert x1l_live.reference_frame == "base_link"
+    assert len(x1l_live.cameras) == 3
     assert len(x1l_live.control_joints) == 18
 
     # Non-X1 profiles must keep their own URDF when installed X1 URDF exists.
-    installed_x1_urdf = (
-        tmp_path / "projects/holobrain/assets/hc_tj_robot.urdf"
-    )
+    installed_x1_urdf = tmp_path / "projects/holobrain/assets/hc_tj_robot.urdf"
     installed_x1_urdf.parent.mkdir(parents=True, exist_ok=True)
     installed_x1_urdf.write_text(urdf_file.read_text())
     monkeypatch.setattr(client, "_REPOSITORY_ROOT", tmp_path)
@@ -729,7 +759,7 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
     parsed = client._parse_args()
     assert parsed.urdf_path == x1l_urdf
     assert parsed.ownership_topic == "/x1l/status/ownership"
-    assert parsed.latency_ewma_alpha == pytest.approx(0.9)
+    assert parsed.latency_ewma_alpha == pytest.approx(0.1)
 
     # Legacy non-DAgger control requires a calibrated reset posture.
     with pytest.raises(ValueError, match="default_joint_positions"):
@@ -744,36 +774,14 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
 
     cfg = replace(parsed, enable_control=True)
     node = fake_ros.create(cfg)
-    node.observations.set_calibration(
-        json.dumps(
-            {
-                "schema": "hc_camera_calibration/v1",
-                "camera": "eye",
-                "resolution": {
-                    "color": {"width": 640, "height": 480},
-                    "depth": {"width": 640, "height": 480},
-                },
-                "rgb": {"fx": 500.0, "fy": 501.0, "cx": 320.0, "cy": 240.0},
-            }
+    expected_subs = {x1l_live.joint_state, x1l_live.ownership_topic}
+    for cam in x1l_live.cameras:
+        expected_subs.update(
+            (cam.color, cam.depth, cam.calibration, cam.extrinsics)
         )
-    )
-    node.observations.set_extrinsics(
-        json.dumps(
-            {
-                "schema": "hc_robot_camera_extrinsics/v1",
-                "common_frame": "QG_Link",
-                "transforms": [
-                    {
-                        "parent_frame": "QG_Link",
-                        "child_frame": "camera_head",
-                        "translation_m": [0.1, -0.2, 0.4],
-                        "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],
-                    }
-                ],
-            }
-        )
-    )
+    assert set(node.subscriptions) == expected_subs
 
+    waist_vals = (-0.45, 0.90, -0.45, -0.01)
     shuffled_names = [
         "YGJ_Joint",
         *reversed(ARM_JOINT_NAMES),
@@ -785,6 +793,8 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
         name: float(idx) * 0.05
         for idx, name in enumerate(x1l_live.control_joints)
     }
+    for name, val in zip(x1l_live.waist_joints, waist_vals, strict=True):
+        target_by_name[name] = val
     shuffled_positions = [target_by_name[name] for name in shuffled_names]
     projected = project_joint_positions(
         shuffled_names, shuffled_positions, x1l_live.control_joints
@@ -792,18 +802,74 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
     assert projected.shape == (18,)
 
     node.now_ns += 10_000_000
+    sec = node.now_ns // 1_000_000_000
+    nsec = node.now_ns % 1_000_000_000
+    ok_jpg, jpg_buf = cv2.imencode(".jpg", np.zeros((4, 6, 3), dtype=np.uint8))
+    ok_png, png_buf = cv2.imencode(
+        ".png", np.full((4, 6), 1500, dtype=np.uint16)
+    )
+    assert ok_jpg and ok_png
+    for idx, cam in enumerate(x1l_live.cameras):
+        node.observations.set_camera_info(
+            _make_camera_info(fx=500.0 + idx, fy=501.0 + idx),
+            camera=cam.column,
+        )
+        cam_to_base = np.eye(4, dtype=np.float64)
+        cam_to_base[:3, 3] = [0.1 * (idx + 1), -0.2, 1.4]
+        tf_msg = _make_transform_stamped(
+            "base_link", f"{cam.column}_optical", cam_to_base, sec, nsec
+        )
+        np.testing.assert_allclose(
+            camera_to_base_transform(tf_msg), cam_to_base, atol=1e-12
+        )
+        node.observations.set_extrinsics_transform(tf_msg, camera=cam.column)
+        node.observations.add_color(
+            node.now_ns, jpg_buf.tobytes(), camera=cam.column
+        )
+        node.observations.add_depth(
+            node.now_ns, png_buf.tobytes(), camera=cam.column
+        )
+
     feedback_msg = fake_ros.Message()
     feedback_msg.name = shuffled_names
     feedback_msg.position = shuffled_positions
     feedback_msg.header.stamp = node.get_clock().now().to_msg()
     node._on_joints(feedback_msg)
-    node.observations.add_color(node.now_ns, b"rgb")
-    node.observations.add_depth(node.now_ns, b"depth")
-    _, _, sync_joints, _, qg_to_eye = node.observations.synchronized()
-    np.testing.assert_allclose(sync_joints.value, projected)
-    np.testing.assert_allclose(qg_to_eye[:3, 3], [-0.1, 0.2, -0.4])
 
-    # Authorize DAgger window and verify 18-joint body + gripper hand output.
+    head_snap, extra_snaps = node.observations.synchronized()
+    assert set(extra_snaps) == {"left_wrist", "right_wrist"}
+    np.testing.assert_allclose(head_snap[2].value, projected)
+    np.testing.assert_allclose(head_snap[4][:3, 3], [-0.1, 0.2, -1.4])
+
+    files, form = client._build_request(
+        head_snap, cfg, 0.8, 0.2, None, 0, extra_snaps
+    )
+    assert json.loads(form["camera_names"]) == [
+        "head",
+        "left_wrist",
+        "right_wrist",
+    ]
+    assert {
+        "head_color",
+        "head_depth",
+        "head_intrinsic",
+        "zhi_to_eye",
+        "left_wrist_color",
+        "left_wrist_depth",
+        "left_wrist_intrinsic",
+        "left_wrist_extrinsic",
+        "right_wrist_color",
+        "right_wrist_depth",
+        "right_wrist_intrinsic",
+        "right_wrist_extrinsic",
+        "current_state",
+        "fk_joint_state",
+    } <= set(files)
+    fk_uploaded = np.load(BytesIO(files["fk_joint_state"][1]))
+    np.testing.assert_allclose(fk_uploaded, waist_vals, atol=1e-6)
+
+    # Authorize DAgger window and verify 18-joint body (waist held at feedback)
+    # + 10-finger OmniHand + gripper_bin commands.
     node._gate.update_ownership(
         {
             "controller_instance_id": "hc",
@@ -833,7 +899,9 @@ def test_x1l_profile_unordered_joints_qg_link_and_gripper_commands(
     np.testing.assert_allclose(body_cmd.position, projected)
     right_cmd = node.publishers[x1l_live.right_hand].messages[-1]
     left_cmd = node.publishers[x1l_live.left_hand].messages[-1]
-    assert right_cmd.name == ["gripper", "gripper_bin"]
-    np.testing.assert_allclose(right_cmd.position, [0.8, 1.0])
-    assert left_cmd.name == ["gripper", "gripper_bin"]
-    np.testing.assert_allclose(left_cmd.position, [0.2, 0.0])
+    exp_r_names, exp_r_pos = hand_command_with_binary("right", 0.8)
+    exp_l_names, exp_l_pos = hand_command_with_binary("left", 0.2)
+    assert right_cmd.name == list(exp_r_names)
+    np.testing.assert_allclose(right_cmd.position, exp_r_pos)
+    assert left_cmd.name == list(exp_l_names)
+    np.testing.assert_allclose(left_cmd.position, exp_l_pos)

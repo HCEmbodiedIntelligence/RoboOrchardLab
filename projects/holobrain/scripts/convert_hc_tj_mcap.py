@@ -385,13 +385,19 @@ def _parse_joint_sample(
     topic: str,
     profile: profiles.RobotProfile,
 ) -> _JointSample:
-    """Project arm states and retain the measured waist for camera FK."""
+    """Project arm (and configured waist) states and retain waist for X1 FK."""
     measured = topic == profile.joint_state
     exact_order = profile.state_order if measured else profile.command_order
-    waist_joints = profile.waist_joints if measured else ()
-    indices = _joint_indices(
-        message, topic, profiles.ARM_JOINT_NAMES, exact_order
+    waist_joints = (
+        profile.waist_joints
+        if measured and profile.waist_parent is not None
+        else ()
     )
+    selected_joints = (
+        *profiles.ARM_JOINT_NAMES,
+        *profile.recorded_waist_joints,
+    )
+    indices = _joint_indices(message, topic, selected_joints, exact_order)
 
     def select(values: Sequence[float]) -> np.ndarray:
         if not len(values):
@@ -622,13 +628,10 @@ def _resolve_stamped_poses(
     return poses, atol
 
 
-def _check_static_camera(
-    streams: dict[str, list[Any]],
-    camera: profiles.CameraProfile,
-    *,
-    pose_atol: float = 1e-7,
+def _check_static_calibration(
+    streams: dict[str, list[Any]], camera: profiles.CameraProfile
 ) -> None:
-    """Require a constant calibration and pose for a fixed camera."""
+    """Require a constant intrinsic calibration and matching image shapes."""
     calibrations = streams[camera.calibration]
     first = calibrations[0]
     intrinsic_atol = (
@@ -653,6 +656,20 @@ def _check_static_camera(
             raise ValueError(
                 f"{camera.calibration} changes within the episode"
             )
+    for topic in (camera.color, camera.depth):
+        if any(image.image_hw != first.image_hw for image in streams[topic]):
+            raise ValueError(
+                f"{topic} image shape differs from {camera.calibration}"
+            )
+
+
+def _check_static_extrinsics(
+    streams: dict[str, list[Any]],
+    camera: profiles.CameraProfile,
+    *,
+    pose_atol: float = 1e-7,
+) -> None:
+    """Require a constant camera pose in the robot reference frame."""
     poses = streams[camera.extrinsics]
     pose = poses[0]
     for current in poses[1:]:
@@ -667,11 +684,6 @@ def _check_static_camera(
             )
         ):
             raise ValueError(f"{camera.extrinsics} changes within the episode")
-    for topic in (camera.color, camera.depth):
-        if any(image.image_hw != first.image_hw for image in streams[topic]):
-            raise ValueError(
-                f"{topic} image shape differs from {camera.calibration}"
-            )
 
 
 def _validate_connections(
@@ -793,8 +805,14 @@ def _load_source(
             streams[camera.extrinsics], pose_atol = _resolve_stamped_poses(
                 samples, streams[profile.joint_state], profile, camera
             )
+        elif not streams[camera.extrinsics]:
+            raise ValueError(
+                f"Required topic {camera.extrinsics} has no messages"
+            )
         if camera.calibration_tolerance_ns is None:
-            _check_static_camera(streams, camera, pose_atol=pose_atol)
+            _check_static_calibration(streams, camera)
+        if camera.effective_extrinsics_tolerance_ns is None:
+            _check_static_extrinsics(streams, camera, pose_atol=pose_atol)
     return _ParsedSource(
         profile,
         streams,
@@ -844,15 +862,21 @@ def _synchronize_source(
         if index:
             rules[rgb] = camera.color, head.column, DEFAULT_DEPTH_TOLERANCE_NS
         rules[depth] = camera.depth, rgb, DEFAULT_DEPTH_TOLERANCE_NS
-        tolerance = camera.calibration_tolerance_ns
-        if tolerance is not None:
-            for key in (rgb, depth):
+        cal_tolerance = camera.calibration_tolerance_ns
+        ext_tolerance = camera.effective_extrinsics_tolerance_ns
+        for key in (rgb, depth):
+            if cal_tolerance is not None:
                 rules[f"{key}_calibration"] = (
                     camera.calibration,
                     key,
-                    tolerance,
+                    cal_tolerance,
                 )
-                rules[f"{key}_extrinsics"] = camera.extrinsics, key, tolerance
+            if ext_tolerance is not None:
+                rules[f"{key}_extrinsics"] = (
+                    camera.extrinsics,
+                    key,
+                    ext_tolerance,
+                )
     rules.update(
         {
             "joint_state": (
@@ -990,8 +1014,8 @@ class _HcTjEpisodePackaging(EpisodePackaging):
             ),
         )
 
-    @staticmethod
     def _joint_state(
+        self,
         sample: _JointSample,
         right_finger: _FingerSample,
         left_finger: _FingerSample,
@@ -999,9 +1023,11 @@ class _HcTjEpisodePackaging(EpisodePackaging):
         """Insert each binary gripper state after its seven arm joints.
 
         The finger topics carry position only, so their velocity and effort
-        entries are always zero in the returned 16-axis state.
+        entries are always zero. Any ``profile.recorded_waist_joints`` follow
+        ``L_ban`` at the end of the vector.
         """
-        right_arm = len(profiles.ARM_JOINT_NAMES) // 2
+        total_arms = len(profiles.ARM_JOINT_NAMES)
+        right_arm = total_arms // 2
 
         def with_fingers(
             values: np.ndarray, right_value: float, left_value: float
@@ -1010,8 +1036,9 @@ class _HcTjEpisodePackaging(EpisodePackaging):
                 (
                     values[:right_arm],
                     np.asarray([right_value], dtype=np.float32),
-                    values[right_arm:],
+                    values[right_arm:total_arms],
                     np.asarray([left_value], dtype=np.float32),
+                    values[total_arms:],
                 )
             )
 
@@ -1024,7 +1051,7 @@ class _HcTjEpisodePackaging(EpisodePackaging):
             position=torch.from_numpy(position[None]),
             velocity=torch.from_numpy(velocity[None]),
             effort=torch.from_numpy(effort[None]),
-            names=list(profiles.HOLOBRAIN_JOINT_NAMES),
+            names=list(self.profile.dataset_joint_names),
             timestamps=[sample.timestamp_ns],
         )
 
@@ -1267,15 +1294,24 @@ def _preflight_sources(
         sources[path] = profile
     first = sources[source_paths[0]]
     if any(
-        tuple(c.column for c in profile.cameras)
-        != tuple(c.column for c in first.cameras)
+        (
+            tuple(c.column for c in profile.cameras),
+            profile.reference_frame,
+            profile.dataset_joint_names,
+        )
+        != (
+            tuple(c.column for c in first.cameras),
+            first.reference_frame,
+            first.dataset_joint_names,
+        )
         for profile in sources.values()
     ):
         files = ", ".join(
             f"{path} ({profile.name})" for path, profile in sources.items()
         )
         raise ValueError(
-            f"Incompatible camera columns; convert separately: {files}"
+            f"Incompatible camera columns or robot profiles; "
+            f"convert separately: {files}"
         )
     return sources
 
@@ -1293,12 +1329,13 @@ def convert_hc_tj_mcap(
 ) -> dict[str, Any]:
     """Convert hc_tj MCAP files into one multi-episode HoloBrain RODataset.
 
-    The ``joints`` and ``actions`` columns use a 16-axis per-arm layout:
-    ``Joint1_R..Joint7_R, R_ban, Joint1_L..Joint7_L, L_ban``. The two
-    ``*_ban`` positions are synchronized binary end-effector states.
+    The ``joints`` and ``actions`` columns store ``Joint1_R..Joint7_R, R_ban,
+    Joint1_L..Joint7_L, L_ban`` (16 axes on X1, plus ``JGJ_Joint, QGJ_Joint,
+    YGJ_Joint, QG_Joint`` for 20 axes on X1L). The two ``*_ban`` positions are
+    synchronized binary end-effector states.
     X1_io, X1_old, and X1 share a head-camera schema and may be combined.
     Convert X1L separately to store head and both wrist RGB-D cameras with
-    per-image intrinsics and poses relative to QG_Link.
+    static CameraInfo intrinsics and dynamic extrinsics relative to base_link.
 
     Args:
         input_path: A source MCAP, a recursively searched directory, or a
@@ -1344,6 +1381,7 @@ def convert_hc_tj_mcap(
             f"The dataset path '{destination}' already exists. "
             "Use force_overwrite=True to replace it."
         )
+    # 文件扫描、截断恢复与 Profile 预检
     sources = _preflight_sources(source_paths, robot_type, recover_truncated)
     first = sources[source_paths[0]]
     urdf_contents = {

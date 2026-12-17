@@ -29,6 +29,8 @@ pytest.importorskip("rosbags")
 from projects.holobrain.configs.hc_tj_mcap_profiles import (
     HOLOBRAIN_JOINT_NAMES,
     ROBOT_PROFILES,
+    X1L_JOINT_NAMES,
+    X1L_WAIST_JOINT_NAMES,
 )
 from projects.holobrain.scripts.convert_hc_tj_mcap import (
     MCAP_MAGIC,
@@ -41,11 +43,8 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     hand_command_with_binary,
 )
 from projects.holobrain.scripts.replay_hc_tj_mcap_urdf import (
-    FINGER_MAX_POSITION_RAD,
-    FINGER_MIN_POSITION_RAD,
-    TORSO_JOINT_CONFIG,
-    _load_joint_samples,
-    _source_joint_config,
+    DatasetSpec as ReplayDatasetSpec,
+    _load_episode as _load_replay_episode,
 )
 from robo_orchard_lab.dataset.hc_tj import AddNormTaskProgress, HcTjRODataset
 from robo_orchard_lab.dataset.robot import RODataset
@@ -444,17 +443,22 @@ def test_synthetic_mcap_converts_to_ro_dataset(
     np.testing.assert_array_equal(
         frame["joints"].velocity.numpy()[0, [7, 15]], [0, 0]
     )
-    replay_actions, replay_joints, episode_count = _load_joint_samples(
-        output, episode_index=0
+    replay_spec = ReplayDatasetSpec(
+        paths=[str(output)],
+        profile=ROBOT_PROFILES["X1_old" if october else "X1_io"],
+        joint_names=HOLOBRAIN_JOINT_NAMES,
+    )
+    _, _, episode_count, replay_streams = _load_replay_episode(
+        replay_spec, episode_index=0
     )
     assert episode_count == 1
-    assert len(replay_actions) == len(replay_joints) == 2
-    replay_config = _source_joint_config(replay_actions[0])
-    assert replay_config["R_ban"] == FINGER_MAX_POSITION_RAD
-    assert replay_config["L_ban"] == FINGER_MIN_POSITION_RAD
-    assert all(
-        replay_config[name] == value
-        for name, value in TORSO_JOINT_CONFIG.items()
+    assert (
+        len(replay_streams["actions"].timestamps_ns)
+        == len(replay_streams["joints"].timestamps_ns)
+        == 2
+    )
+    np.testing.assert_array_equal(
+        replay_streams["actions"].positions[0, [7, 15]], [0.0, 1.0]
     )
     right_topic = (
         "/action/right_hand/joint_states"
@@ -698,7 +702,7 @@ def _write_x1l(
     missing_depth=False,
     stale_pose=False,
     bad_frame=False,
-    head_camera_info=False,
+    legacy_json=False,
 ) -> Path:
     """Write three moving cameras with distinct RGB/depth sampling times."""
     from rosbags.rosbag2 import StoragePlugin, Writer
@@ -709,14 +713,21 @@ def _write_x1l(
     image_type = types["sensor_msgs/msg/CompressedImage"]
     joint_type = types["sensor_msgs/msg/JointState"]
     string_type = types["std_msgs/msg/String"]
+    camera_info_type = types["sensor_msgs/msg/CameraInfo"]
+    tf_type = types["geometry_msgs/msg/TransformStamped"]
+    transform_type = types["geometry_msgs/msg/Transform"]
+    vec3_type = types["geometry_msgs/msg/Vector3"]
+    quat_type = types["geometry_msgs/msg/Quaternion"]
     cameras = ("head", "left_wrist", "right_wrist")
+
+    def header(timestamp, frame_id=""):
+        sec, nsec = divmod(timestamp, 1_000_000_000)
+        return types["std_msgs/msg/Header"](
+            stamp=types["builtin_interfaces/msg/Time"](sec=sec, nanosec=nsec),
+            frame_id=frame_id,
+        )
+
     with Writer(path, version=9, storage_plugin=StoragePlugin.MCAP) as writer:
-        if head_camera_info:
-            writer.add_connection(
-                "/observation/cameras/head/camera_info",
-                "sensor_msgs/msg/CameraInfo",
-                typestore=store,
-            )
         connections = {}
 
         def write(topic, timestamp, message):
@@ -730,14 +741,29 @@ def _write_x1l(
                 store.serialize_cdr(message, message.__msgtype__),
             )
 
-        def header(timestamp):
-            sec, nsec = divmod(timestamp, 1_000_000_000)
-            return types["std_msgs/msg/Header"](
-                stamp=types["builtin_interfaces/msg/Time"](
-                    sec=sec, nanosec=nsec
-                ),
-                frame_id="",
-            )
+        if not legacy_json:
+            for camera_index, camera in enumerate(cameras):
+                fx = float(10 + camera_index)
+                ci = camera_info_type(
+                    header=header(1_000_000_000, f"{camera}_optical"),
+                    height=4,
+                    width=6,
+                    distortion_model="plumb_bob",
+                    d=np.zeros(5),
+                    k=np.array([fx, 0, 3, 0, 4.1, 2, 0, 0, 1]),
+                    r=np.eye(3).ravel(),
+                    p=np.zeros(12),
+                    binning_x=0,
+                    binning_y=0,
+                    roi=types["sensor_msgs/msg/RegionOfInterest"](
+                        0, 0, 0, 0, False
+                    ),
+                )
+                write(
+                    f"/observation/cameras/{camera}/camera_info",
+                    1_000_000_000,
+                    ci,
+                )
 
         for index, anchor in enumerate((1_000_000_000, 1_100_000_000)):
             arms = list(EXPECTED_SOURCE_JOINT_NAMES[:14])
@@ -807,38 +833,49 @@ def _write_x1l(
                                 data=np.frombuffer(encoded, np.uint8),
                             ),
                         )
-                    calibration = _calibration()
-                    calibration["camera"] = frame
-                    calibration["rgb"]["fx"] = value
-                    # Registration is upstream; native-depth optics may differ.
-                    calibration["depth"] = dict(calibration["rgb"], fx=300.0)
-                    calibration["rgb_depth_extrinsics"] = {
-                        "rotation_layout": "row_major",
-                        "rotation": np.eye(3).flatten().tolist(),
-                        "translation_unit": "mm",
-                        "translation": [20.0, 0.0, 0.0],
-                        "direction": "rgb_to_depth",
-                    }
-                    write(
-                        f"{prefix}/calibration",
-                        timestamp,
-                        string_type(data=json.dumps(calibration)),
-                    )
-                    pose = _extrinsics()
-                    pose["common_frame"] = "QG_Link"
-                    transform = pose["transforms"][0]
-                    transform.update(
-                        parent_frame="QG_Link",
-                        child_frame=f"camera_{camera}",
-                        translation_m=[value, 0, 0],
-                    )
-                    if bad_frame and camera == "right_wrist":
-                        transform["child_frame"] = "camera_left_wrist"
-                    if not (stale_pose and camera == "right_wrist" and index):
+                    if legacy_json:
+                        calibration = _calibration()
+                        calibration["camera"] = frame
+                        write(
+                            f"{prefix}/calibration",
+                            timestamp,
+                            string_type(data=json.dumps(calibration)),
+                        )
+                        pose = _extrinsics()
+                        pose["common_frame"] = "base_link"
+                        pose["transforms"][0].update(
+                            parent_frame="base_link",
+                            child_frame=f"camera_{camera}",
+                            translation_m=[value, 0, 0],
+                        )
                         write(
                             f"{prefix}/extrinsics",
                             timestamp,
                             string_type(data=json.dumps(pose)),
+                        )
+                    elif not (
+                        stale_pose and camera == "right_wrist" and index
+                    ):
+                        parent = (
+                            "QG_Link"
+                            if bad_frame and camera == "right_wrist"
+                            else "base_link"
+                        )
+                        write(
+                            f"{prefix}/extrinsics",
+                            timestamp,
+                            tf_type(
+                                header=header(timestamp, parent),
+                                child_frame_id=f"{camera}_optical",
+                                transform=transform_type(
+                                    translation=vec3_type(
+                                        x=float(value), y=0.0, z=0.0
+                                    ),
+                                    rotation=quat_type(
+                                        x=0.0, y=0.0, z=0.0, w=1.0
+                                    ),
+                                ),
+                            ),
                         )
     return path / f"{path.name}.mcap"
 
@@ -856,9 +893,7 @@ def test_x1l_three_camera_round_trip(
         "X1L",
         replace(ROBOT_PROFILES["X1L"], urdf=synthetic_urdf),
     )
-    source = _write_x1l(
-        tmp_path / "bag", stale_pose=stale_pose, head_camera_info=True
-    )
+    source = _write_x1l(tmp_path / "bag", stale_pose=stale_pose)
     output = tmp_path / "dataset"
     report = convert_hc_tj_mcap(
         input_path=source,
@@ -881,10 +916,10 @@ def test_x1l_three_camera_round_trip(
     for index in range(expected):
         row = dataset[index]
         for key in ("joints", "actions"):
-            assert row[key].names == list(HOLOBRAIN_JOINT_NAMES)
+            assert row[key].names == list(X1L_JOINT_NAMES)
             np.testing.assert_array_equal(
                 row[key].position[0],
-                [*range(7), index, *range(7, 14), 1 - index],
+                [*range(7), index, *range(7, 14), 1 - index, 0, 1, 100.0, 2],
             )
         for camera_index, camera in enumerate(
             ("head", "left_wrist", "right_wrist")
@@ -897,8 +932,10 @@ def test_x1l_three_camera_round_trip(
                     cv2.IMREAD_UNCHANGED,
                 )
                 assert np.all(decoded == value)
-                assert image.intrinsic_matrices[0, 0, 0] == value
-                assert image.pose.parent_frame_id == "QG_Link"
+                assert image.intrinsic_matrices[0, 0, 0] == float(
+                    10 + camera_index
+                )
+                assert image.pose.parent_frame_id == "base_link"
                 assert (
                     image.frame_id
                     == image.pose.child_frame_id
@@ -926,11 +963,252 @@ def test_x1l_rejects_incomplete_or_incompatible_inputs(
     with pytest.raises(ValueError, match="X1L.*missing.*left_wrist/depth"):
         convert_hc_tj_mcap(input_path=incomplete, **kwargs)
     invalid = _write_x1l(tmp_path / "invalid", bad_frame=True)
-    with pytest.raises(ValueError, match=r"X1L.*right_wrist/extrinsics"):
+    with pytest.raises(ValueError, match=r"right_wrist/extrinsics.*base_link"):
         convert_hc_tj_mcap(input_path=invalid, **kwargs)
+    legacy = _write_x1l(tmp_path / "legacy", legacy_json=True)
+    with pytest.raises(
+        ValueError, match="conflict|Mixed|CameraInfo|Transform"
+    ):
+        convert_hc_tj_mcap(input_path=legacy, robot_type="X1L", **kwargs)
     x1 = _write_synthetic_mcap(tmp_path / "single", october=True)
     with pytest.raises(ValueError, match="Incompatible camera columns"):
         convert_hc_tj_mcap(input_path=[invalid, x1], **kwargs)
     with pytest.raises(ValueError, match="requested X1"):
         convert_hc_tj_mcap(input_path=invalid, robot_type="X1", **kwargs)
     assert not kwargs["output_path"].exists()
+
+
+def test_x1l_camera_info_transform_stamped_and_hc_tj_ro_dataset(
+    tmp_path: Path,
+    synthetic_urdf: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Convert spec-compliant X1L CameraInfo + TransformStamped and load it."""
+    from rosbags.rosbag2 import StoragePlugin, Writer
+    from rosbags.typesys import Stores, get_typestore
+    from scipy.spatial.transform import Rotation
+
+    monkeypatch.setitem(
+        ROBOT_PROFILES,
+        "X1L",
+        replace(ROBOT_PROFILES["X1L"], urdf=synthetic_urdf),
+    )
+    store = get_typestore(Stores.ROS2_HUMBLE)
+    types = store.types
+    image_type = types["sensor_msgs/msg/CompressedImage"]
+    joint_type = types["sensor_msgs/msg/JointState"]
+    cam_info_type = types["sensor_msgs/msg/CameraInfo"]
+    roi_type = types["sensor_msgs/msg/RegionOfInterest"]
+    tf_type = types["geometry_msgs/msg/TransformStamped"]
+    transform_type = types["geometry_msgs/msg/Transform"]
+    vec3_type = types["geometry_msgs/msg/Vector3"]
+    quat_type = types["geometry_msgs/msg/Quaternion"]
+    header_type = types["std_msgs/msg/Header"]
+    time_type = types["builtin_interfaces/msg/Time"]
+
+    bag_dir = tmp_path / "x1l_spec_bag"
+    cameras = (
+        ("head", (4, 6), "eye_rgb_optical"),
+        ("left_wrist", (6, 8), "left_wrist_color_optical_frame"),
+        ("right_wrist", (6, 8), "right_wrist_color_optical_frame"),
+    )
+    waist_by_step = (
+        (-0.45, 0.90, -0.45, -0.01),
+        (-0.40, 0.85, -0.42, 0.02),
+    )
+    expected_head_in_base = np.eye(4, dtype=np.float64)
+    expected_head_in_base[:3, 3] = [0.13, -0.01, 1.50]
+
+    with Writer(
+        bag_dir, version=9, storage_plugin=StoragePlugin.MCAP
+    ) as writer:
+        connections = {}
+
+        def write(topic, timestamp, message):
+            if topic not in connections:
+                connections[topic] = writer.add_connection(
+                    topic, message.__msgtype__, typestore=store
+                )
+            writer.write(
+                connections[topic],
+                timestamp,
+                store.serialize_cdr(message, message.__msgtype__),
+            )
+
+        def make_header(timestamp, frame_id=""):
+            sec, nsec = divmod(timestamp, 1_000_000_000)
+            return header_type(
+                stamp=time_type(sec=sec, nanosec=nsec), frame_id=frame_id
+            )
+
+        for step, anchor in enumerate((1_000_000_000, 1_040_000_000)):
+            waist = waist_by_step[step]
+            joint_names = [
+                *EXPECTED_SOURCE_JOINT_NAMES[:14],
+                *X1L_WAIST_JOINT_NAMES,
+            ]
+            positions = np.asarray(
+                [*(np.arange(14) * 0.05 + step * 0.1), *waist],
+                dtype=np.float64,
+            )
+            for topic in ("/observation/joint_states", "/action/joint_states"):
+                write(
+                    topic,
+                    anchor,
+                    joint_type(
+                        header=make_header(anchor),
+                        name=joint_names,
+                        position=positions,
+                        velocity=np.array([]),
+                        effort=np.array([]),
+                    ),
+                )
+            for side, closed in (("right", step), ("left", 1 - step)):
+                h_names, h_pos = hand_command_with_binary(side, float(closed))
+                write(
+                    f"/action/{side}_hand/joint_states",
+                    anchor,
+                    joint_type(
+                        header=make_header(anchor),
+                        name=list(h_names),
+                        position=h_pos,
+                        velocity=np.array([]),
+                        effort=np.array([]),
+                    ),
+                )
+            for cam_idx, (cam, (h, w), child_frame) in enumerate(cameras):
+                prefix = f"/observation/cameras/{cam}"
+                rgb_bytes = _encode_image(
+                    np.full((h, w, 3), 20 + step + cam_idx, np.uint8), ".jpg"
+                )
+                depth_bytes = _encode_image(
+                    np.full((h, w), 500, np.uint16), ".png"
+                )
+                write(
+                    f"{prefix}/color/compressed",
+                    anchor,
+                    image_type(
+                        header=make_header(anchor, child_frame),
+                        format="jpeg",
+                        data=np.frombuffer(rgb_bytes, np.uint8),
+                    ),
+                )
+                write(
+                    f"{prefix}/depth/compressed",
+                    anchor,
+                    image_type(
+                        header=make_header(anchor, child_frame),
+                        format="16UC1; png",
+                        data=np.frombuffer(depth_bytes, np.uint8),
+                    ),
+                )
+                write(
+                    f"{prefix}/camera_info",
+                    anchor,
+                    cam_info_type(
+                        header=make_header(anchor, child_frame),
+                        height=h,
+                        width=w,
+                        distortion_model="plumb_bob",
+                        d=np.zeros(5),
+                        k=np.array(
+                            [
+                                400.0 + cam_idx,
+                                0,
+                                w / 2,
+                                0,
+                                401.0,
+                                h / 2,
+                                0,
+                                0,
+                                1,
+                            ]
+                        ),
+                        r=np.eye(3).ravel(),
+                        p=np.zeros(12),
+                        binning_x=0,
+                        binning_y=0,
+                        roi=roi_type(0, 0, 0, 0, False),
+                    ),
+                )
+                cam_in_base = expected_head_in_base.copy()
+                cam_in_base[0, 3] += cam_idx * 0.2 + step * 0.05
+                qx, qy, qz, qw = Rotation.from_matrix(
+                    cam_in_base[:3, :3]
+                ).as_quat()
+                write(
+                    f"{prefix}/extrinsics",
+                    anchor,
+                    tf_type(
+                        make_header(anchor, "base_link"),
+                        child_frame,
+                        transform_type(
+                            vec3_type(*cam_in_base[:3, 3].tolist()),
+                            quat_type(qx, qy, qz, qw),
+                        ),
+                    ),
+                )
+
+    mcap_file = bag_dir / f"{bag_dir.name}.mcap"
+    x1l_out = tmp_path / "x1l_ro"
+    report = convert_hc_tj_mcap(
+        input_path=mcap_file,
+        output_path=x1l_out,
+        robot_type="auto",
+        task_name="x1l_spec",
+        instruction="Organize table.",
+    )
+    assert report["robot_type"] == "X1L"
+    assert report["total_frames"] == 2
+
+    # 16-DOF mode projects arm+hand joints and exposes waist fk_joint_state.
+    hc_ds_16 = HcTjRODataset(
+        paths=[str(x1l_out)],
+        hist_steps=1,
+        pred_steps=2,
+        joint_names=HOLOBRAIN_JOINT_NAMES,
+        fk_joint_names=X1L_WAIST_JOINT_NAMES,
+    )
+    sample = hc_ds_16[0]
+    assert sample["cam_names"] == ["head", "left_wrist", "right_wrist"]
+    assert isinstance(sample["imgs"], list) and len(sample["imgs"]) == 3
+    assert sample["imgs"][0].shape == (4, 6, 3)
+    assert sample["imgs"][1].shape == (6, 8, 3)
+    assert sample["joint_state"].shape == (3, 16)
+    np.testing.assert_allclose(sample["fk_joint_state"], waist_by_step[0])
+    for depth_map in sample["depths"]:
+        np.testing.assert_allclose(depth_map, 0.5, atol=1e-6)
+    np.testing.assert_allclose(
+        np.linalg.inv(sample["T_world2cam"][0]),
+        expected_head_in_base,
+        atol=1e-5,
+    )
+
+    # 20-DOF mode projects arm + hand + waist joints directly.
+    hc_ds_20 = HcTjRODataset(
+        paths=[str(x1l_out)],
+        hist_steps=1,
+        pred_steps=2,
+        joint_names=X1L_JOINT_NAMES,
+    )
+    sample_20 = hc_ds_20[0]
+    assert sample_20["joint_state"].shape == (3, 20)
+    np.testing.assert_allclose(
+        sample_20["joint_state"][0, 16:], waist_by_step[0]
+    )
+    assert "fk_joint_state" not in sample_20
+
+    # Verify HcTjRODataset refuses to mix X1 and X1L datasets.
+    x1_mcap = _write_synthetic_mcap(tmp_path / "x1_bag", october=True)
+    x1_out = tmp_path / "x1_ro"
+    convert_hc_tj_mcap(
+        input_path=x1_mcap,
+        output_path=x1_out,
+        urdf_path=synthetic_urdf,
+        task_name="x1",
+        instruction="Move.",
+    )
+    with pytest.raises(ValueError, match="Cannot mix datasets"):
+        HcTjRODataset(
+            paths=[str(x1_out), str(x1l_out)], hist_steps=1, pred_steps=2
+        )

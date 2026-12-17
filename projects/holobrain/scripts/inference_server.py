@@ -78,7 +78,6 @@ from robo_orchard_core.utils.logging import LoggerManager  # noqa: E402
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HORIZON,
     ACTION_HZ,
-    HC_TJ_JOINT_NAMES,
     ProtocolError,
     validate_inference_request,
 )
@@ -180,8 +179,8 @@ def _form_int(request_data: dict[str, Any], name: str) -> int | None:
 
 def _decode_hc_tj_async_request(
     request_data: dict[str, Any],
-) -> MultiArmManipulationInput:
-    """Decode the strict model-native 16-axis HC-TJ v1 protocol."""
+) -> tuple[MultiArmManipulationInput, tuple[str, ...]]:
+    """Decode the strict model-native HC-TJ/X1L asynchronous request."""
     missing = [name for name in _REQUIRED_FIELDS if name not in request_data]
     if missing:
         raise ProtocolError(f"missing required fields: {missing}")
@@ -192,6 +191,39 @@ def _decode_hc_tj_async_request(
     if not isinstance(joint_names, list):
         raise ProtocolError("joint_names must be a JSON string array")
 
+    extra_cameras: dict[str, tuple[Any, Any, Any, Any]] = {}
+    if "camera_names" in request_data:
+        try:
+            camera_names = json.loads(request_data["camera_names"])
+        except (TypeError, json.JSONDecodeError):
+            camera_names = None
+        if (
+            not isinstance(camera_names, list)
+            or not camera_names
+            or camera_names[0] != "head"
+            or len(set(camera_names)) != len(camera_names)
+            or not all(isinstance(c, str) and c for c in camera_names)
+        ):
+            raise ProtocolError(
+                "camera_names must be a unique JSON array starting with 'head'"
+            )
+        for cam_name in camera_names[1:]:
+            req_keys = (
+                f"{cam_name}_color",
+                f"{cam_name}_depth",
+                f"{cam_name}_intrinsic",
+                f"{cam_name}_extrinsic",
+            )
+            missing_cam = [k for k in req_keys if k not in request_data]
+            if missing_cam:
+                raise ProtocolError(
+                    f"missing required camera fields for {cam_name!r}: "
+                    f"{missing_cam}"
+                )
+            extra_cameras[cam_name] = tuple(
+                _load_npy(request_data, key) for key in req_keys
+            )  # type: ignore[assignment]
+
     validated = validate_inference_request(
         head_color=_load_npy(request_data, "head_color"),
         head_depth=_load_npy(request_data, "head_depth"),
@@ -200,6 +232,12 @@ def _decode_hc_tj_async_request(
         current_state=_load_npy(request_data, "current_state"),
         joint_names=joint_names,
         instruction=request_data["instruction"],
+        extra_cameras=extra_cameras or None,
+        fk_joint_state=(
+            _load_npy(request_data, "fk_joint_state")
+            if "fk_joint_state" in request_data
+            else None
+        ),
         remaining_actions=(
             _load_npy(request_data, "remaining_actions")
             if "remaining_actions" in request_data
@@ -208,15 +246,27 @@ def _decode_hc_tj_async_request(
         delay_horizon=_form_int(request_data, "delay_horizon"),
     )
     remaining = validated.remaining_actions
-    return MultiArmManipulationInput(
-        image={"head": [validated.head_color]},
-        depth={"head": [validated.head_depth]},
-        history_joint_state=[validated.current_state],
-        intrinsic={"head": validated.head_intrinsic_mat},
-        t_world2cam={"head": validated.zhi_to_eye_mat},
-        instruction=validated.instruction,
-        remaining_actions=remaining[None] if remaining is not None else None,
-        delay_horizon=validated.delay_horizon,
+    return (
+        MultiArmManipulationInput(
+            image={cam: [obs.color] for cam, obs in validated.cameras.items()},
+            depth={cam: [obs.depth] for cam, obs in validated.cameras.items()},
+            history_joint_state=[validated.current_state],
+            fk_joint_state=validated.fk_joint_state,
+            intrinsic={
+                cam: obs.intrinsic_mat
+                for cam, obs in validated.cameras.items()
+            },
+            t_world2cam={
+                cam: obs.world_to_cam_mat
+                for cam, obs in validated.cameras.items()
+            },
+            instruction=validated.instruction,
+            remaining_actions=(
+                remaining[None] if remaining is not None else None
+            ),
+            delay_horizon=validated.delay_horizon,
+        ),
+        validated.joint_names,
     )
 
 
@@ -235,7 +285,8 @@ def _pipeline_has_rtc() -> bool:
 def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
     """Run one serialized HC-TJ inference and return native 30 Hz actions."""
     started = time.perf_counter()
-    model_input = _decode_hc_tj_async_request(request_data)
+    model_input, joint_names = _decode_hc_tj_async_request(request_data)
+    joint_dim = len(joint_names)
     if model_input.remaining_actions is not None and not _pipeline_has_rtc():
         raise ProtocolError(
             "remaining_actions requires the loaded model to configure "
@@ -246,7 +297,7 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
         raise ProtocolError("grad_cam must be true or false")
     selectors = {}
     for name, upper in (
-        ("joint", len(HC_TJ_JOINT_NAMES)),
+        ("joint", joint_dim),
         ("step", ACTION_HORIZON),
     ):
         index = _form_int(request_data, f"grad_cam_{name}")
@@ -290,20 +341,20 @@ def _infer_hc_tj_async(request_data: dict[str, Any]) -> dict[str, Any]:
     )
     if (
         actions.ndim != 2
-        or actions.shape[1] != len(HC_TJ_JOINT_NAMES)
+        or actions.shape[1] != joint_dim
         or not 0 < len(actions) <= ACTION_HORIZON
         or not np.all(np.isfinite(actions))
     ):
         raise RuntimeError(
             "pipeline returned invalid HC-TJ actions; expected finite "
-            f"[1..{ACTION_HORIZON},16], got {actions.shape}"
+            f"[1..{ACTION_HORIZON},{joint_dim}], got {actions.shape}"
         )
     if output.task_progress is not None:
         # Progress line displayed by the local launcher.
         print(f"[task_progress] {output.task_progress.item():.1%}", flush=True)
     return {
         "actions": actions.astype(np.float32).tolist(),
-        "joint_names": list(HC_TJ_JOINT_NAMES),
+        "joint_names": list(joint_names),
         "action_hz": ACTION_HZ,
         "action_horizon": len(actions),
         "inference_ms": (finished - decoded) * 1000,

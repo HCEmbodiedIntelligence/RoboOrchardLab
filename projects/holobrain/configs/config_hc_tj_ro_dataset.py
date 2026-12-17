@@ -30,13 +30,14 @@ from dataset_factory import (
 )
 from hc_tj_mcap_profiles import (
     ARM_JOINT_NAMES,
+    CONFIG_ROBOT_PROFILES,
     HOLOBRAIN_JOINT_NAMES,
-    ROBOT_PROFILES,
 )
 
 # Importing hc_tj_mcap_profiles puts the repository root on sys.path.
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     load_arm_joint_limits,
+    load_joint_limits,
 )
 
 __all__ = ["build_datasets", "build_processors", "build_transforms"]
@@ -46,58 +47,109 @@ _DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "arrow_dataset"
 
 @lru_cache
 def _robot_kinematics(robot_type: str):
-    """Return arm scale/shift, FK arm joint ids, and root -> reference."""
+    """Return arm/waist scale/shift, FK joint ids, and root -> reference."""
     import pytorch_kinematics as pk
     import torch
 
-    profile = ROBOT_PROFILES[robot_type]
+    profile = CONFIG_ROBOT_PROFILES[robot_type]
     lower, upper = load_arm_joint_limits(profile.urdf)
     scale_shift = [
         [float(hi - lo) / 2, float(hi + lo) / 2]
         for lo, hi in zip(lower, upper, strict=True)
     ]
+    waist_scale_shift: list[list[float]] = []
+    if profile.waist_joints:
+        w_lower, w_upper = load_joint_limits(
+            profile.urdf, profile.waist_joints
+        )
+        waist_scale_shift = [
+            [float(hi - lo) / 2, float(hi + lo) / 2]
+            for lo, hi in zip(w_lower, w_upper, strict=True)
+        ]
     chain = pk.build_chain_from_urdf(profile.urdf.read_bytes())
     names = chain.get_joint_parameter_names()
     arm_joint_id = [
         [names.index(name) for name in ARM_JOINT_NAMES[:7]],
         [names.index(name) for name in ARM_JOINT_NAMES[7:]],
     ]
-    zero = torch.zeros((1, len(names)), dtype=torch.float32)
-    # pytorch_kinematics returns reference -> root. The historical
-    # T_base2world field needs root -> reference.
-    # 腰部置0，计算zhi_link到base的变换矩阵,然后求逆
-    ref_to_root_mat = chain.forward_kinematics(zero)[
-        profile.reference_frame
-    ].get_matrix()[0]
-    root_to_ref = torch.linalg.inv(ref_to_root_mat).tolist()
-    return scale_shift, arm_joint_id, root_to_ref
+    waist_joint_id = [names.index(name) for name in profile.waist_joints]
+    if profile.reference_frame == chain._root.name:
+        root_to_ref = torch.eye(4, dtype=torch.float32).tolist()
+    else:
+        zero = torch.zeros((1, len(names)), dtype=torch.float32)
+        # pytorch_kinematics returns reference -> root. The historical
+        # T_base2world field needs root -> reference.
+        ref_to_root_mat = chain.forward_kinematics(zero)[
+            profile.reference_frame
+        ].get_matrix()[0]
+        root_to_ref = torch.linalg.inv(ref_to_root_mat).tolist()
+    return (
+        scale_shift,
+        waist_scale_shift,
+        arm_joint_id,
+        waist_joint_id,
+        root_to_ref,
+    )
 
 
-def _dataset(robot_type: str, data_paths: list[str], has_grippers=True):
+def _dataset(
+    robot_type: str,
+    data_paths: list[str],
+    has_grippers: bool = True,
+):
     """Build one dataset entry whose robot parameters come from a profile."""
-    profile = ROBOT_PROFILES[robot_type]
-    scale_shift, arm_joint_id, root_to_ref = _robot_kinematics(robot_type)
+    profile = CONFIG_ROBOT_PROFILES[robot_type]
+    predict_waist = profile.predict_waist
+    if predict_waist and not has_grippers:
+        raise ValueError("predict_waist requires has_grippers=True")
+    if predict_waist and not profile.waist_joints:
+        raise ValueError(f"Profile {robot_type} defines no waist_joints")
+    (
+        scale_shift,
+        waist_scale_shift,
+        arm_joint_id,
+        waist_joint_id,
+        root_to_ref,
+    ) = _robot_kinematics(robot_type)
     gripper = [[0.5, 0.5]]
+    fk_joint_names = profile.unpredicted_fk_joints
+    if predict_waist:
+        joint_names = profile.model_joint_names
+        joint_scale_shift = (
+            scale_shift[:7]
+            + gripper
+            + scale_shift[7:]
+            + gripper
+            + waist_scale_shift
+        )
+    elif has_grippers:
+        joint_names = HOLOBRAIN_JOINT_NAMES
+        joint_scale_shift = (
+            scale_shift[:7] + gripper + scale_shift[7:] + gripper
+        )
+    else:
+        joint_names = ARM_JOINT_NAMES
+        joint_scale_shift = scale_shift
     return {
         "robot_type": robot_type,
         "data_paths": data_paths,
         "urdf": str(profile.urdf),
+        "reference_frame": profile.reference_frame,
         "cam_names": [camera.column for camera in profile.cameras],
-        "joint_names": (
-            HOLOBRAIN_JOINT_NAMES if has_grippers else ARM_JOINT_NAMES
-        ),
+        "joint_names": joint_names,
+        "fk_joint_names": fk_joint_names,
         "arm_joint_id": arm_joint_id,
+        "waist_joint_id": waist_joint_id,
+        "waist_links": list(profile.waist_links),
+        "waist_torso_link": profile.waist_torso_link,
+        "predict_waist": predict_waist,
         "finger_keys": (
             [list(links) for links in profile.finger_links]
             if has_grippers
             else [[], []]
         ),
         "has_grippers": has_grippers,
-        "joint_scale_shift": (
-            scale_shift[:7] + gripper + scale_shift[7:] + gripper
-            if has_grippers
-            else scale_shift
-        ),
+        "joint_scale_shift": joint_scale_shift,
         "T_base2world": root_to_ref,
     }
 
@@ -360,11 +412,15 @@ def _build_datasets(config, dataset_names, mode, registry, transforms_fn):
             paths=paths,
             hist_steps=config["hist_steps"],
             pred_steps=config["pred_steps"],
+            depth_scale=data_config.get("base_depth_scale", 1000),
             drop_incomplete_chunks=config.get("drop_incomplete_chunks", False),
             pred_interval_dict=data_config.get(
                 "pred_interval_dict", config.get("pred_interval_dict")
             ),
             joint_names=data_config["joint_names"],
+            cam_names=data_config["cam_names"],
+            reference_frame=data_config["reference_frame"],
+            fk_joint_names=data_config.get("fk_joint_names", ()),
             transforms=[build(item) for item in as_sequence(transforms)],
         )
         logging.info(

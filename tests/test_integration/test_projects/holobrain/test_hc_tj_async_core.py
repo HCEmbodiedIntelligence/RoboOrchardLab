@@ -78,8 +78,27 @@ class TestProtocol:
         value = validate_inference_request(**kwargs)
 
         assert value.current_state.shape == (16,)
+        assert value.cameras["head"].color.shape == (4, 6, 3)
         assert value.remaining_actions.shape == (5, 16)
         assert value.delay_horizon == 2
+
+    def test_requires_fk_joint_state_for_multi_camera_16dof_request(self):
+        kwargs = _request_kwargs()
+        kwargs["extra_cameras"] = {
+            "left_wrist": (
+                np.zeros((4, 6, 3), dtype=np.uint8),
+                np.ones((4, 6), dtype=np.float32),
+                np.eye(4, dtype=np.float64),
+                np.eye(4, dtype=np.float64),
+            ),
+        }
+        with pytest.raises(ProtocolError, match="fk_joint_state"):
+            validate_inference_request(**kwargs)
+
+        kwargs["fk_joint_state"] = np.zeros(4, dtype=np.float32)
+        value = validate_inference_request(**kwargs)
+        assert set(value.cameras) == {"head", "left_wrist"}
+        assert value.fk_joint_state.shape == (4,)
 
     @pytest.mark.parametrize(
         ("field", "value"),
@@ -472,7 +491,8 @@ class TestObservationAndConfiguration:
         # Newer arrivals must not replace history needed by the latest RGB.
         buffer.add_depth(2_000_000_000, b"newer png")
         buffer.add_joints(2_000_000_000, np.ones(17))
-        snapshot = buffer.synchronized()
+        snapshot, extra = buffer.synchronized()
+        assert extra == {}
         assert len(snapshot) == 5
         assert snapshot[0].timestamp_ns == 1_000_000_000
         assert snapshot[1].timestamp_ns == 1_049_000_000
@@ -508,7 +528,7 @@ class TestObservationAndConfiguration:
         )
         assert config.inference_hz == 15.0
         assert config.state_timeout_s == 0.6
-        assert config.first_point_jump_rad == 2.0
+        assert config.first_point_jump_rad == 4.0
 
     def test_competing_publisher_filter_excludes_only_self(self):
         infos = [

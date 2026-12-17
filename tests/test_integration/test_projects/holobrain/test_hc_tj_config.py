@@ -36,6 +36,10 @@ from config_hc_tj_task_progress_dataset import (  # noqa: E402
 from config_holobrain_qwen_hc_tj import (  # noqa: E402
     config as model_config,
 )
+from config_x1l_dataset import (  # noqa: E402
+    build_transforms as build_x1l_transforms,
+    dataset_config as x1l_dataset_config,
+)
 
 
 class _Dataset:
@@ -104,7 +108,7 @@ def test_hc_tj_transforms_use_per_arm_gripper_layout():
 def test_hc_tj_config_uses_fixed_16_axis_dataset():
     data_config = dataset_config["hc_tj"]
     assert data_config["data_paths"] == [
-        str(CONFIG_DIR.parent / "data" / "arrow_dataset" / "hc_tj_260818_fix")
+        str(CONFIG_DIR.parent / "data" / "arrow_dataset" / "grasp_red_snack")
     ]
 
 
@@ -126,24 +130,41 @@ def test_hc_tj_14dof_transforms_exclude_grippers():
 
 
 def test_dataset_entry_loads_x1l_profile_parameters():
-    resolved = _dataset("X1L", [])
-    deploy_transforms = build_transforms(
+    import numpy as np
+
+    resolved = x1l_dataset_config["x1l"]
+    train_transforms = build_x1l_transforms(
+        {"hist_steps": 1, "pred_steps": 2}, "training", resolved
+    )
+    deploy_transforms = build_x1l_transforms(
         {"hist_steps": 1, "pred_steps": 2}, "deploy", resolved
     )
-    by_type = {item["type"].__name__: item for item in deploy_transforms}
+    train_by_type = {item["type"].__name__: item for item in train_transforms}
+    deploy_by_type = {
+        item["type"].__name__: item for item in deploy_transforms
+    }
 
-    assert resolved["urdf"].endswith("X1L.SLDASM.urdf")
+    assert resolved["urdf"].endswith("x1l/urdf/x1l.urdf")
+    assert resolved["reference_frame"] == "base_link"
     assert resolved["cam_names"] == ["head", "left_wrist", "right_wrist"]
+    assert len(resolved["joint_names"]) == 16
+    assert resolved["fk_joint_names"] == (
+        "JGJ_Joint",
+        "QGJ_Joint",
+        "YGJ_Joint",
+        "QG_Joint",
+    )
+    np.testing.assert_allclose(resolved["T_base2world"], np.eye(4))
     assert resolved["arm_joint_id"] == [
         list(range(41, 48)),
         list(range(18, 25)),
     ]
+    assert resolved["waist_joint_id"] == [12, 13, 14, 15]
     assert resolved["finger_keys"] == [["TCP_Link_R"], ["TCP_Link_L"]]
-    assert by_type["CalibrationToExtrinsic"]["cam_names"] == [
-        "head",
-        "left_wrist",
-        "right_wrist",
-    ]
+    assert "ApplyWaistToBaseEgo" in train_by_type
+    assert "ApplyWaistToBaseEgo" in deploy_by_type
+    assert "MultiArmKinematics" in train_by_type
+    assert "CalibrationToExtrinsic" not in deploy_by_type
 
 
 def test_dataset_entry_rejects_unknown_robot_type():
@@ -171,6 +192,8 @@ def test_task_progress_dataset_config_uses_x1_old_profile():
 
 def test_hc_tj_model_config_enables_rtc_for_async_deployment():
     plugin = model_config["async_inference_plugin"]
+    if isinstance(plugin, tuple) and len(plugin) == 1:
+        plugin = plugin[0]
 
     assert plugin == {
         "type": (
@@ -182,5 +205,139 @@ def test_hc_tj_model_config_enables_rtc_for_async_deployment():
 
 def test_hc_tj_dataset_names_do_not_collide_across_registered_configs():
     # Every registered builder gets the same dataset_names list, so a shared
-    # name would mix samples with and without task-progress targets.
-    assert not set(dataset_config) & set(task_progress_dataset_config)
+    # name would mix incompatible robot or target configurations.
+    registries = (
+        set(dataset_config),
+        set(task_progress_dataset_config),
+        set(x1l_dataset_config),
+    )
+    assert sum(len(names) for names in registries) == len(
+        set().union(*registries)
+    )
+
+
+def test_x1l_16dof_and_20dof_base_link_kinematics_match_exact_urdf_fk():
+    import numpy as np
+    import torch
+
+    from robo_orchard_lab.models.holobrain.utils import recompute
+    from robo_orchard_lab.utils.build import build
+
+    entry_16 = x1l_dataset_config["x1l"]
+    entry_20 = x1l_dataset_config["x1l_20dof"]
+    assert len(entry_20["joint_names"]) == 20
+    assert entry_20["fk_joint_names"] == ()
+
+    val_16 = [
+        build(item)
+        for item in build_x1l_transforms(
+            {"hist_steps": 1, "pred_steps": 2, "dst_wh": (64, 48)},
+            "validation",
+            entry_16,
+        )
+    ]
+    val_20 = [
+        build(item)
+        for item in build_x1l_transforms(
+            {"hist_steps": 1, "pred_steps": 2, "dst_wh": (64, 48)},
+            "validation",
+            entry_20,
+        )
+    ]
+
+    arm_r = np.array(
+        [-1.40, -0.66, 1.42, -1.72, -0.53, 0.08, 0.13], dtype=np.float64
+    )
+    arm_l = np.array(
+        [1.54, -0.46, -1.47, -1.65, 0.48, 0.34, -0.10], dtype=np.float64
+    )
+    waist = np.array([-0.45, 0.89, -0.45, 0.01], dtype=np.float64)
+    q16 = np.r_[arm_r, 1.0, arm_l, 0.0]
+    q20 = np.r_[q16, waist]
+
+    # Arbitrary dynamic camera extrinsics relative to base_link.
+    base_to_head = np.eye(4, dtype=np.float64)
+    base_to_head[:3, 3] = [-0.12, 0.01, -1.50]
+    base_to_lw = np.eye(4, dtype=np.float64)
+    base_to_lw[:3, 3] = [-0.47, -0.34, -1.13]
+    base_to_rw = np.eye(4, dtype=np.float64)
+    base_to_rw[:3, 3] = [-0.45, 0.26, -1.16]
+
+    def make_sample(joints_vec, fk_vec=None):
+        intrinsic = np.tile(np.eye(4, dtype=np.float64), (3, 1, 1))
+        intrinsic[:, 0, 0] = 400.0
+        intrinsic[:, 1, 1] = 400.0
+        intrinsic[:, 0, 2] = 32.0
+        intrinsic[:, 1, 2] = 24.0
+        sample = {
+            "text": "pick object",
+            "uuid": "ep0",
+            "cam_names": ["head", "left_wrist", "right_wrist"],
+            "imgs": [
+                np.zeros((40, 64, 3), dtype=np.uint8),
+                np.zeros((48, 64, 3), dtype=np.uint8),
+                np.zeros((48, 64, 3), dtype=np.uint8),
+            ],
+            "depths": [
+                np.ones((40, 64), dtype=np.float64),
+                np.ones((48, 64), dtype=np.float64),
+                np.ones((48, 64), dtype=np.float64),
+            ],
+            "intrinsic": intrinsic,
+            "T_world2cam": np.stack([base_to_head, base_to_lw, base_to_rw]),
+            "joint_state": np.tile(joints_vec, (3, 1)),
+            "master_joint_state": np.tile(joints_vec, (3, 1)),
+            "step_index": 0,
+            "step_index_in_chunk": 0,
+        }
+        if fk_vec is not None:
+            sample["fk_joint_state"] = fk_vec.copy()
+        return sample
+
+    out_16 = make_sample(q16, waist)
+    for ts in val_16:
+        out_16 = ts(out_16)
+
+    out_20 = make_sample(q20)
+    for ts in val_20:
+        out_20 = ts(out_20)
+
+    # Multi-camera projection matrices stay unaffected by ApplyWaistToBaseEgo.
+    torch.testing.assert_close(
+        out_16["projection_mat"], out_20["projection_mat"]
+    )
+    # 16-DOF arm+TCP poses in head camera frame must match 20-DOF full-body FK.
+    torch.testing.assert_close(
+        out_16["hist_robot_state"],
+        out_20["hist_robot_state"][:, :16],
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert out_20["hist_robot_state"].shape == (1, 20, 8)
+    assert out_20["pred_robot_state"].shape == (2, 20, 8)
+
+    # Missing fk_joint_state must raise loudly instead of silently zeroing.
+    missing_fk_sample = make_sample(q16, fk_vec=None)
+    with pytest.raises(ValueError, match="fk_joint_state"):
+        for ts in val_16:
+            missing_fk_sample = ts(missing_fk_sample)
+
+    # Diffusion recompute() must preserve exact base_link -> head FK poses.
+    batch_16 = {
+        "kinematics": [out_16["kinematics"]],
+        "embodiedment_mat": out_16["embodiedment_mat"][None],
+        "joint_scale_shift": torch.tensor(
+            entry_16["joint_scale_shift"], dtype=torch.float32
+        )[None],
+    }
+    norm_16 = (
+        out_16["hist_robot_state"][None, ..., :1]
+        - batch_16["joint_scale_shift"][:, None, :, 1:2]
+    ) / batch_16["joint_scale_shift"][:, None, :, 0:1]
+    recomputed = recompute(norm_16, batch_16)
+    torch.testing.assert_close(
+        recomputed[..., 1:],
+        out_16["hist_robot_state"][None, ..., 1:],
+        atol=1e-5,
+        rtol=1e-5,
+    )

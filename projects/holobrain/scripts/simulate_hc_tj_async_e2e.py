@@ -70,7 +70,10 @@ if str(_CONFIG_DIR) not in sys.path:
     sys.path.insert(0, str(_CONFIG_DIR))
 
 # Importing hc_tj_mcap_profiles puts the repository root on sys.path.
-from hc_tj_mcap_profiles import ROBOT_PROFILES, RobotProfile  # noqa: E402
+from hc_tj_mcap_profiles import (  # noqa: E402
+    CONFIG_ROBOT_PROFILES,
+    RobotProfile,
+)
 
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
     HcTjAsyncClientConfig,
@@ -182,8 +185,13 @@ def _resolve_dataset(name: str) -> DatasetSpec:
     # Config modules need torch/pytorch_kinematics, so import them lazily.
     import config_hc_tj_ro_dataset as ro_config
     import config_hc_tj_task_progress_dataset as progress_config
+    import config_x1l_dataset as x1l_config
 
-    registry = {**ro_config.dataset_config, **progress_config.dataset_config}
+    registry = {
+        **ro_config.dataset_config,
+        **progress_config.dataset_config,
+        **x1l_config.dataset_config,
+    }
     if name not in registry:
         raise ValueError(
             f"Unknown dataset {name!r}; available: {sorted(registry)}"
@@ -195,7 +203,7 @@ def _resolve_dataset(name: str) -> DatasetSpec:
     return DatasetSpec(
         name,
         paths,
-        ROBOT_PROFILES[entry["robot_type"]],
+        CONFIG_ROBOT_PROFILES[entry["robot_type"]],
         tuple(entry["joint_names"]),
     )
 
