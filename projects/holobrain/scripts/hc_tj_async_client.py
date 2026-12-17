@@ -74,22 +74,10 @@ from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
 )
 
 __all__ = [
-    "BOOTSTRAP_MOTION_LIMITS",
     "HcTjAsyncClientConfig",
     "ObservationBuffer",
     "main",
 ]
-
-# Bootstrap safety bounds used only before the first /status/control/ownership
-# snapshot arrives (or in offline non-DAgger replay). Authoritative runtime
-# limits are configured solely in the robot middleware.yaml (ros.intervention)
-# and synchronized automatically via ownership["motion_limits"].
-BOOTSTRAP_MOTION_LIMITS: dict[str, float] = {
-    "first_point_jump_rad": 0.50,
-    "max_target_error_rad": 0.30,
-    "max_arm_velocity_rad_s": 2.0,
-    "max_arm_acceleration_rad_s2": 3.0,
-}
 
 _RESET_POSITION_TOLERANCE_RAD = 0.02
 _MAX_CONSECUTIVE_DAGGER_JUMPS = 3
@@ -125,11 +113,6 @@ class HcTjAsyncClientConfig:
     request_timeout_s: float = 30.0
     camera_timeout_s: float = 1.0
     state_timeout_s: float = 0.6
-    max_arm_velocity_rad_s: float | None = None
-    max_arm_acceleration_rad_s2: float | None = None
-    """Optional CLI/debug override; None syncs from robot ownership motion_limits."""
-    first_point_jump_rad: float | None = None
-    max_target_error_rad: float | None = None
     latency_ewma_alpha: float = 0.1
     robot_profile: RobotProfile = X1_REAL
     ownership_topic: str = ""
@@ -166,18 +149,6 @@ class HcTjAsyncClientConfig:
             )
         if self.camera_timeout_s <= 0 or self.state_timeout_s <= 0:
             raise ValueError("camera and state timeouts must be positive")
-        for value, label in (
-            (self.max_arm_velocity_rad_s, "arm velocity"),
-            (self.max_arm_acceleration_rad_s2, "arm acceleration"),
-            (self.first_point_jump_rad, "first_point_jump_rad"),
-            (self.max_target_error_rad, "max_target_error_rad"),
-        ):
-            if value is not None and (
-                isinstance(value, bool)
-                or not math.isfinite(value)
-                or value <= 0
-            ):
-                raise ValueError(f"{label} must be finite and positive")
         if not 0 < self.latency_ewma_alpha <= 1:
             raise ValueError("latency_ewma_alpha must be in (0, 1]")
         profile = self.robot_profile
@@ -542,54 +513,19 @@ class _HcTjAsyncNode:
         camera = profile.cameras[0]
         self.observations = ObservationBuffer(robot_profile=profile)
         lower, upper = load_arm_joint_limits(config.urdf_path)
-        arm_velocity = (
-            config.max_arm_velocity_rad_s
-            if config.max_arm_velocity_rad_s is not None
-            else BOOTSTRAP_MOTION_LIMITS["max_arm_velocity_rad_s"]
-        )
-        arm_acceleration = (
-            config.max_arm_acceleration_rad_s2
-            if config.max_arm_acceleration_rad_s2 is not None
-            else BOOTSTRAP_MOTION_LIMITS["max_arm_acceleration_rad_s2"]
-        )
-        self._first_point_jump_rad = (
-            config.first_point_jump_rad
-            if config.first_point_jump_rad is not None
-            else BOOTSTRAP_MOTION_LIMITS["first_point_jump_rad"]
-        )
-        self._tracking_limit_rad = (
-            config.max_target_error_rad
-            if config.max_target_error_rad is not None
-            else (
-                BOOTSTRAP_MOTION_LIMITS["max_target_error_rad"]
-                if config.enable_dagger
-                else None
-            )
-        )
+        # Motion & safety limits are configured solely on the robot side
+        # (adapters/robots/<profile>/middleware.yaml -> ros.intervention) and
+        # delivered via /status/control/ownership["motion_limits"].
+        self._motion_limits_ready: bool = not config.enable_dagger
+        self._first_point_jump_rad: float | None = None
+        self._tracking_limit_rad: float | None = None
         self._motion_limits_source = (
-            "cli_override"
-            if any(
-                v is not None
-                for v in (
-                    config.max_arm_velocity_rad_s,
-                    config.max_arm_acceleration_rad_s2,
-                    config.first_point_jump_rad,
-                    config.max_target_error_rad,
-                )
-            )
-            else (
-                "bootstrap_waiting_robot_ownership"
-                if config.enable_dagger
-                else "bootstrap_offline"
-            )
+            "awaiting_robot_ownership"
+            if config.enable_dagger
+            else "offline_replay"
         )
         self._last_synced_motion_limits: dict[str, Any] | None = None
-        self.limiter = ArmCommandLimiter(
-            lower,
-            upper,
-            arm_velocity,
-            max_acceleration_rad_s2=arm_acceleration,
-        )
+        self.limiter = ArmCommandLimiter(lower, upper)
         self._default_joint_positions = (
             np.asarray(profile.default_joint_positions, dtype=np.float64)
             if not config.enable_dagger
@@ -792,25 +728,8 @@ class _HcTjAsyncNode:
             + json.dumps(
                 {
                     "source": self._motion_limits_source,
-                    "arm_velocity_rad_s": self.limiter.max_velocity_rad_s,
-                    "arm_acceleration_rad_s2": (
-                        self.limiter.max_acceleration_rad_s2
-                    ),
-                    "first_point_jump_rad": self._first_point_jump_rad,
-                    "tracking_limit_rad": self._tracking_limit_rad,
-                    "step_rad": (
-                        self.limiter.max_velocity_rad_s / config.control_hz
-                    ),
-                    "overrides": {
-                        "max_arm_velocity_rad_s": (
-                            config.max_arm_velocity_rad_s
-                        ),
-                        "max_arm_acceleration_rad_s2": (
-                            config.max_arm_acceleration_rad_s2
-                        ),
-                        "first_point_jump_rad": config.first_point_jump_rad,
-                        "max_target_error_rad": config.max_target_error_rad,
-                    },
+                    "synced_from_robot": self._motion_limits_ready,
+                    "ownership_topic": config.ownership_topic,
                     "control_hz": config.control_hz,
                     "inference_hz": config.inference_hz,
                     "state_timeout_s": config.state_timeout_s,
@@ -832,7 +751,9 @@ class _HcTjAsyncNode:
 
     def _window_allowed(self, window: str) -> bool:
         return not self.config.enable_dagger or (
-            self._gate.allows(window) and self._relay.ready(window)
+            self._motion_limits_ready
+            and self._gate.allows(window)
+            and self._relay.ready(window)
         )
 
     def _latch_fault(self, reason: str) -> None:
@@ -942,38 +863,30 @@ class _HcTjAsyncNode:
 
     def _sync_motion_limits(self, remote: dict[str, float] | None) -> None:
         """Synchronize safety/motion limits broadcast by robot middleware."""
-        if not remote:
+        required = (
+            "first_point_jump_rad",
+            "max_target_error_rad",
+            "max_arm_velocity_rad_s",
+            "max_arm_acceleration_rad_s2",
+        )
+        if not remote or not all(k in remote for k in required):
             return
         cfg = self.config
         with self._lock:
-            if "max_arm_velocity_rad_s" in remote:
-                remote_vel = float(remote["max_arm_velocity_rad_s"])
-                self.limiter.max_velocity_rad_s = (
-                    min(cfg.max_arm_velocity_rad_s, remote_vel)
-                    if cfg.max_arm_velocity_rad_s is not None
-                    else remote_vel
+            self.limiter.max_velocity_rad_s = float(
+                remote["max_arm_velocity_rad_s"]
+            )
+            self.limiter.max_acceleration_rad_s2 = float(
+                remote["max_arm_acceleration_rad_s2"]
+            )
+            self._first_point_jump_rad = float(
+                remote["first_point_jump_rad"]
+            )
+            if cfg.enable_dagger:
+                self._tracking_limit_rad = float(
+                    remote["max_target_error_rad"]
                 )
-            if (
-                cfg.max_arm_acceleration_rad_s2 is None
-                and "max_arm_acceleration_rad_s2" in remote
-            ):
-                self.limiter.max_acceleration_rad_s2 = float(
-                    remote["max_arm_acceleration_rad_s2"]
-                )
-            if (
-                cfg.first_point_jump_rad is None
-                and "first_point_jump_rad" in remote
-            ):
-                self._first_point_jump_rad = float(
-                    remote["first_point_jump_rad"]
-                )
-            if cfg.enable_dagger and "max_target_error_rad" in remote:
-                remote_err = float(remote["max_target_error_rad"])
-                self._tracking_limit_rad = (
-                    min(cfg.max_target_error_rad, remote_err)
-                    if cfg.max_target_error_rad is not None
-                    else remote_err
-                )
+            self._motion_limits_ready = True
             active = {
                 "source": "robot_ownership",
                 "arm_velocity_rad_s": self.limiter.max_velocity_rad_s,
@@ -1205,12 +1118,17 @@ class _HcTjAsyncNode:
                     feedback = feedback_sample.value[:14]
                     with self._lock:
                         active_jump_limit = self._first_point_jump_rad
+                    if self.config.enable_dagger and active_jump_limit is None:
+                        return
                     try:
-                        validate_action_chunk(
-                            entry_chunk,
-                            feedback,
-                            first_point_jump_rad=active_jump_limit,
-                        )
+                        if active_jump_limit is not None:
+                            validate_action_chunk(
+                                entry_chunk,
+                                feedback,
+                                first_point_jump_rad=active_jump_limit,
+                            )
+                        else:
+                            validate_action_chunk(entry_chunk, feedback)
                     except ActionDiscontinuityError as error:
                         raw_jump = np.max(
                             np.abs(arm_actions(actions[0]) - feedback)
@@ -1657,13 +1575,6 @@ def _parse_args() -> HcTjAsyncClientConfig:
         raw = os.environ.get(env_key)
         return float(raw) if raw is not None else float(defaults[field_name])
 
-    def optional_env_float(env_key: str, field_name: str) -> float | None:
-        raw = os.environ.get(env_key)
-        if raw is not None and raw.strip() != "":
-            return float(raw)
-        default_val = defaults[field_name]
-        return float(default_val) if default_val is not None else None
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--instruction", required=True)
@@ -1691,28 +1602,6 @@ def _parse_args() -> HcTjAsyncClientConfig:
         type=float,
         default=env_float("HC_TJ_CONTROL_HZ", "control_hz"),
     )
-    parser.add_argument(
-        "--max-arm-velocity-rad-s",
-        type=float,
-        default=optional_env_float(
-            "HC_TJ_MAX_ARM_VELOCITY_RAD_S", "max_arm_velocity_rad_s"
-        ),
-        help=(
-            "Optional debug override; omit to sync automatically from robot "
-            "middleware (/status/control/ownership motion_limits)"
-        ),
-    )
-    parser.add_argument(
-        "--max-arm-acceleration-rad-s2",
-        type=float,
-        default=optional_env_float(
-            "HC_TJ_MAX_ARM_ACCELERATION_RAD_S2", "max_arm_acceleration_rad_s2"
-        ),
-        help=(
-            "Optional debug override; omit to sync automatically from robot "
-            "middleware (/status/control/ownership motion_limits)"
-        ),
-    )
     parser.add_argument("--allow-competing-publishers", action="store_true")
     parser.add_argument(
         "--inference-hz",
@@ -1733,28 +1622,6 @@ def _parse_args() -> HcTjAsyncClientConfig:
         "--state-timeout-s",
         type=float,
         default=env_float("HC_TJ_STATE_TIMEOUT_S", "state_timeout_s"),
-    )
-    parser.add_argument(
-        "--first-point-jump-rad",
-        type=float,
-        default=optional_env_float(
-            "HC_TJ_FIRST_POINT_JUMP_RAD", "first_point_jump_rad"
-        ),
-        help=(
-            "Optional debug override; omit to sync automatically from robot "
-            "middleware (/status/control/ownership motion_limits)"
-        ),
-    )
-    parser.add_argument(
-        "--max-target-error-rad",
-        type=float,
-        default=optional_env_float(
-            "HC_TJ_MAX_TARGET_ERROR_RAD", "max_target_error_rad"
-        ),
-        help=(
-            "Optional debug override; omit to sync automatically from robot "
-            "middleware (/status/control/ownership motion_limits)"
-        ),
     )
     options = vars(parser.parse_args())
     profile = LIVE_ROBOT_PROFILES[options.pop("robot_type")]
