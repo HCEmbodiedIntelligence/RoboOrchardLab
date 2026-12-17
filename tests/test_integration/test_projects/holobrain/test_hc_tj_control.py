@@ -138,6 +138,32 @@ class RobotControlGateTest(unittest.TestCase):
         second = self.gate.snapshot()
         self.assertEqual(second["revision"], 2)
 
+    def test_ownership_extracts_and_validates_motion_limits(self):
+        limits = {
+            "first_point_jump_rad": 0.5,
+            "max_target_error_rad": 0.3,
+            "max_arm_velocity_rad_s": 2.0,
+            "max_arm_acceleration_rad_s2": 3.0,
+        }
+        self.gate.update_ownership(
+            ownership(motion_limits=limits), 1_000_000_000
+        )
+        snap = self.gate.snapshot()
+        self.assertTrue(snap["allowed"])
+        self.assertEqual(snap["ownership"]["motion_limits"], limits)
+
+        for bad in (
+            {"max_arm_velocity_rad_s": -1.0},
+            {"first_point_jump_rad": True},
+            "not-a-dict",
+        ):
+            with self.assertRaises(ValueError):
+                self.gate.update_ownership(
+                    ownership(1_100_000_000, 2, motion_limits=bad),
+                    1_100_000_000,
+                )
+            self.assertFalse(self.gate.snapshot()["allowed"])
+
 
 class ServiceControlGateTest(unittest.TestCase):
     def setUp(self):

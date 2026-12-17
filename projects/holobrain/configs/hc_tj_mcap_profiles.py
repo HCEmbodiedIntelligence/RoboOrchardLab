@@ -49,6 +49,7 @@ __all__ = [
     "LIVE_ROBOT_PROFILES",
     "RobotProfile",
     "ROBOT_PROFILES",
+    "X1L_REAL",
     "X1_REAL",
     "resolve_profile",
 ]
@@ -184,8 +185,6 @@ class RobotProfile:
         DEFAULT_X1_JOINT_POSITIONS
     )
     hand_command_mode: HandCommandMode = HandCommandMode.FINGERS_WITH_BINARY
-    dagger_arm_velocity_rad_s: float | None = 3.0
-    dagger_tracking_limit_rad: float | None = 0.30
     finger_links: tuple[tuple[str, ...], tuple[str, ...]] = (
         ("R_ban_Link",),
         ("L_ban_Link",),
@@ -340,7 +339,14 @@ X1_REAL = replace(
     right_hand="/hc_teleop/joint_cmd_finger_right",
     left_hand="/hc_teleop/joint_cmd_finger_left",
 )
-LIVE_ROBOT_PROFILES = {X1_REAL.name: X1_REAL}
+X1L_REAL = replace(
+    X1L,
+    name="X1L_REAL",
+    joint_command="/hc_teleop/joint_cmd",
+    right_hand="/hc_teleop/joint_cmd_finger_right",
+    left_hand="/hc_teleop/joint_cmd_finger_left",
+)
+LIVE_ROBOT_PROFILES = {p.name: p for p in (X1_REAL, X1L_REAL)}
 
 
 def resolve_profile(

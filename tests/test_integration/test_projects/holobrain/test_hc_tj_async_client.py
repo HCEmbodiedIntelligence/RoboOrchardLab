@@ -446,21 +446,29 @@ def ros(monkeypatch):
         node.destroy_node()
 
 
-def send_state(node, ros, state="AUTO", epoch=1, dagger_enabled=True):
-    msg = ros.Message()
-    msg.data = json.dumps(
-        dict(
-            controller_instance_id="hc",
-            session_id="session",
-            epoch=epoch,
-            sequence=epoch,
-            state=state,
-            phase="grant" if state == "AUTO" else "revoke",
-            source="motion",
-            dagger_enabled=dagger_enabled,
-            published_stamp_ns=node.now_ns,
-        )
+def send_state(
+    node,
+    ros,
+    state="AUTO",
+    epoch=1,
+    dagger_enabled=True,
+    motion_limits=None,
+):
+    payload = dict(
+        controller_instance_id="hc",
+        session_id="session",
+        epoch=epoch,
+        sequence=epoch,
+        state=state,
+        phase="grant" if state == "AUTO" else "revoke",
+        source="motion",
+        dagger_enabled=dagger_enabled,
+        published_stamp_ns=node.now_ns,
     )
+    if motion_limits is not None:
+        payload["motion_limits"] = motion_limits
+    msg = ros.Message()
+    msg.data = json.dumps(payload)
     node._on_ownership(msg)
 
 
@@ -477,16 +485,11 @@ class TestFeedbackRecovery:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        profile = replace(client.X1_REAL, dagger_arm_velocity_rad_s=1.0)
-        assert client.X1_REAL.dagger_arm_velocity_rad_s == 3.0
         node = ros.create(
             config(
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_velocity_rad_s=2.0,
-                first_point_jump_rad=1.0,
-                robot_profile=profile,
             )
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -495,10 +498,16 @@ class TestFeedbackRecovery:
             node.config.robot_profile.joint_command
         ].messages
         action = np.r_[q[:7], 0, q[7:14], 0]
+        middleware_limits = {
+            "first_point_jump_rad": 1.0,
+            "max_target_error_rad": 0.30,
+            "max_arm_velocity_rad_s": 1.0,
+            "max_arm_acceleration_rad_s2": 3.0,
+        }
         for tick in range(180):
             clock[0] = 100.0 + tick * 0.01
             node.now_ns += 10_000_000
-            send_state(node, ros)
+            send_state(node, ros, motion_limits=middleware_limits)
             if tick >= 14:
                 desired = output[tick - 14].position[3]
                 measured[3] += np.clip(desired - measured[3], -0.01, 0.01)
@@ -1173,7 +1182,7 @@ class TestDaggerBoundary:
                 node.config.robot_profile.joint_command
             ].messages
             step = (
-                node.config.max_arm_acceleration_rad_s2
+                node.limiter.max_acceleration_rad_s2
                 / node.config.control_hz**2
             )
             assert output[0].position[3] == pytest.approx(joints[3] - step)
@@ -1721,7 +1730,6 @@ class TestCommandLine:
             inference_hz=12.0,
             state_timeout_s=0.45,
             first_point_jump_rad=0.6,
-            max_arm_acceleration_rad_s2=1.0,
         )
         monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", "g" * 16)
         monkeypatch.setenv("HC_TJ_CONTROL_TOKEN", expected.control_token)
@@ -1760,5 +1768,4 @@ class TestCommandLine:
             inference_hz=10.0,
             state_timeout_s=0.8,
             first_point_jump_rad=0.8,
-            max_arm_acceleration_rad_s2=1.0,
         )

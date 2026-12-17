@@ -48,6 +48,36 @@ class _ControlWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
 
+MOTION_LIMIT_KEYS = (
+    "first_point_jump_rad",
+    "max_target_error_rad",
+    "max_arm_velocity_rad_s",
+    "max_arm_acceleration_rad_s2",
+)
+
+
+def _parse_motion_limits(raw: Any) -> dict[str, float] | None:
+    """Validate optional robot-broadcast motion_limits inside ownership."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("motion_limits must be a mapping")
+    parsed: dict[str, float] = {}
+    for key in MOTION_LIMIT_KEYS:
+        if key not in raw or raw[key] is None:
+            continue
+        value = raw[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"invalid motion_limits.{key}")
+        parsed[key] = float(value)
+    return parsed or None
+
+
 def make_control_server(host: str, port: int, app: Callable) -> WSGIServer:
     """Serve control separately from the single admitted native model call."""
     return make_server(host, port, app, server_class=_ControlWSGIServer)
@@ -129,6 +159,7 @@ class RobotControlGate:
                 or not isinstance(data["source"], str)
             ):
                 raise ValueError("invalid ownership identity or state")
+            motion_limits = _parse_motion_limits(data.get("motion_limits"))
         except (KeyError, TypeError, ValueError) as error:
             self.invalidate("invalid_control")
             raise ValueError("invalid HC ownership snapshot") from error
@@ -190,6 +221,8 @@ class RobotControlGate:
                     data.get("dagger_enabled", data["state"] != "OFF")
                 ),
             )
+            if motion_limits is not None:
+                self._ownership["motion_limits"] = motion_limits
             if allowed and not self._allowed:
                 self._window = uuid.uuid4().hex
                 self.resume_started = self.clock()

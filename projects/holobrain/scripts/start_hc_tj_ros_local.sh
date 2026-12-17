@@ -50,7 +50,7 @@ set -u
 
 PYTHON="${HC_TJ_PYTHON:-/home/hc-em-lap/miniforge3/envs/holobrain/bin/python}"
 MODEL_DIR="${HC_TJ_MODEL_DIR:-/home/hc-em-lap/workspace/weights/holobrain/261130_export/model/}"
-ROBOT_TYPE="${HC_TJ_ROBOT_TYPE:-X1_REAL}"
+ROBOT_TYPE="${HC_TJ_ROBOT_TYPE:-}"
 URDF_ARGS=()
 INFERENCE_PORT="${HC_TJ_INFERENCE_PORT:-2000}"
 INSTRUCTION="${*:-${HC_TJ_INSTRUCTION:-grasp red snack}}"
@@ -126,6 +126,13 @@ else
   export FASTRTPS_DEFAULT_PROFILES_FILE="${RUNTIME_DDS_PROFILE}"
 fi
 export HC_TJ_ROBOT_IP HC_TJ_LOCAL_IP HC_TJ_WIRED_IFACE
+if [[ -z "${ROBOT_TYPE}" ]]; then
+  if [[ "${HC_TJ_ROBOT_IP}" == "192.168.8.10" ]]; then
+    ROBOT_TYPE="X1L_REAL"
+  else
+    ROBOT_TYPE="X1_REAL"
+  fi
+fi
 [[ -f "${FASTRTPS_DEFAULT_PROFILES_FILE}" ]] || {
   echo "[local-launcher] 找不到 DDS 配置: ${FASTRTPS_DEFAULT_PROFILES_FILE}" >&2
   exit 2
@@ -187,8 +194,8 @@ echo "[local-launcher] 模型加载完成，再次确认机器人时钟同步（
 echo "[local-launcher] 推理服务已就绪，启动 ROS 2 直连客户端。按 Ctrl+C 全部停止。"
 echo "[local-launcher] 模型持续推理；动作下发仍需 HC Dashboard 开启程序控制。"
 echo "[local-launcher] 客户端频率、限速与抢占日志: ${CLIENT_LOG}"
-# 手部命令格式、观测和控制话题由所选机器人 profile 决定；
-# 频率、跳变阈值与反馈超时默认继承客户端配置，支持同名 HC_TJ_* 环境变量覆盖。
+# 手部命令格式、观测和控制话题由所选机器人 profile (X1_REAL / X1L_REAL) 决定；
+# 首帧最大跳变弧度、跟踪误差阈值、关节最大速度/加速度由机器人中间件 middleware.yaml (ros.intervention) 唯一配置并经 /status/control/ownership 自动同步。
 export HC_TJ_CONTROL_TOKEN
 "${PYTHON}" "${SCRIPT_DIR}/hc_tj_async_client.py" \
   --robot-type "${ROBOT_TYPE}" \
