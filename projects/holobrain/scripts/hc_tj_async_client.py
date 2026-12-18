@@ -681,7 +681,7 @@ class _HcTjAsyncNode:
                 TransformStamped,
                 camera.extrinsics,
                 guard(self.observations.set_extrinsics_transform),
-                latched,
+                latest_reliable,
             )
         else:
             self.create_subscription(
