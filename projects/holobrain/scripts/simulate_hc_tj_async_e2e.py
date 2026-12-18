@@ -76,6 +76,7 @@ from hc_tj_mcap_profiles import (  # noqa: E402
 )
 
 from projects.holobrain.scripts.hc_tj_async_client import (  # noqa: E402
+    OFFLINE_MOTION_LIMITS,
     HcTjAsyncClientConfig,
     _post_inference,
     _ros_node_class,
@@ -93,6 +94,9 @@ CONTROL_HZ = 20.0
 PUBLISH_HZ = 30.0
 DEPTH_UNITS_PER_METER = 1000
 WINDOW_NAME = "HC-TJ async RGB-D"
+SIMULATION_MOTION_LIMITS = replace(
+    OFFLINE_MOTION_LIMITS, first_point_jump_rad=1.0
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -630,7 +634,6 @@ class Simulation:
             enable_control=True,
             inference_hz=2.0,
             control_hz=CONTROL_HZ,
-            first_point_jump_rad=1.0,
             state_timeout_s=args.state_timeout_s,
             robot_profile=self.profile,
         )
@@ -836,6 +839,9 @@ def _gated_client_class(sim: Simulation) -> type:
     class GatedClient(_ros_node_class()):
         def __init__(self, config: HcTjAsyncClientConfig) -> None:
             super().__init__(config)
+            # No downstream HC control service runs here; tighten the
+            # offline handoff jump bound for dataset-driven playback.
+            self.apply_motion_limits(SIMULATION_MOTION_LIMITS, "simulation")
             self._next_batch = 1
 
         def _request_inference(

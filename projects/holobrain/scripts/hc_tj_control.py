@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from socketserver import ThreadingMixIn
 from typing import Any
 from urllib.error import URLError
@@ -38,6 +39,8 @@ from wsgiref.simple_server import WSGIServer, make_server
 __all__ = [
     "ControlRelay",
     "ControlledInference",
+    "MOTION_LIMIT_KEYS",
+    "MotionLimits",
     "RobotControlGate",
     "ServiceControlGate",
     "make_control_server",
@@ -46,6 +49,87 @@ __all__ = [
 
 class _ControlWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
+
+
+MOTION_LIMIT_KEYS = (
+    "first_point_jump_rad",
+    "max_target_error_rad",
+    "max_arm_velocity_rad_s",
+    "max_arm_acceleration_rad_s2",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MotionLimits:
+    """Arm protection limits owned by the downstream HC control service.
+
+    The robot middleware publishes them in ``ownership["motion_limits"]``
+    (keys ``MOTION_LIMIT_KEYS``), so the inference client carries no local
+    override. ``first_point_jump_rad`` bounds the accepted chunk handoff
+    point against measured feedback, ``max_target_error_rad`` bounds the
+    published command against measured joints during DAgger, and the two
+    rate limits bound successive body commands. All values must be finite
+    and positive.
+    """
+
+    first_point_jump_rad: float
+    max_target_error_rad: float
+    max_arm_velocity_rad_s: float
+    max_arm_acceleration_rad_s2: float
+
+    def __post_init__(self) -> None:
+        for key in MOTION_LIMIT_KEYS:
+            value = getattr(self, key)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"invalid motion_limits.{key}")
+            object.__setattr__(self, key, float(value))
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> MotionLimits | None:
+        """Build limits from an ownership mapping.
+
+        Returns None when ``raw`` is empty or misses any required key, so an
+        incomplete broadcast never activates partially. Raises ValueError for
+        a non-mapping or an invalid value.
+        """
+        if not raw:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("motion_limits must be a mapping")
+        if any(raw.get(key) is None for key in MOTION_LIMIT_KEYS):
+            return None
+        return cls(**{key: raw[key] for key in MOTION_LIMIT_KEYS})
+
+    def as_dict(self) -> dict[str, float]:
+        """Return the ownership wire representation."""
+        return {key: getattr(self, key) for key in MOTION_LIMIT_KEYS}
+
+
+def _parse_motion_limits(raw: Any) -> dict[str, float] | None:
+    """Validate optional robot-broadcast motion_limits inside ownership."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("motion_limits must be a mapping")
+    parsed: dict[str, float] = {}
+    for key in MOTION_LIMIT_KEYS:
+        if key not in raw or raw[key] is None:
+            continue
+        value = raw[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"invalid motion_limits.{key}")
+        parsed[key] = float(value)
+    return parsed or None
 
 
 def make_control_server(host: str, port: int, app: Callable) -> WSGIServer:
@@ -108,6 +192,9 @@ class RobotControlGate:
         Invalid payloads close the gate and raise ValueError. Old snapshots are
         ignored and never renew the lease. New controller instances retire the
         previous instance, preventing delayed messages from switching back.
+        An optional ``motion_limits`` mapping is validated (present keys must
+        be finite and positive) and kept in ``state()["ownership"]``; the
+        client activates it only as a complete MotionLimits set.
         """
         try:
             instance, session = (
@@ -129,6 +216,7 @@ class RobotControlGate:
                 or not isinstance(data["source"], str)
             ):
                 raise ValueError("invalid ownership identity or state")
+            motion_limits = _parse_motion_limits(data.get("motion_limits"))
         except (KeyError, TypeError, ValueError) as error:
             self.invalidate("invalid_control")
             raise ValueError("invalid HC ownership snapshot") from error
@@ -190,6 +278,8 @@ class RobotControlGate:
                     data.get("dagger_enabled", data["state"] != "OFF")
                 ),
             )
+            if motion_limits is not None:
+                self._ownership["motion_limits"] = motion_limits
             if allowed and not self._allowed:
                 self._window = uuid.uuid4().hex
                 self.resume_started = self.clock()

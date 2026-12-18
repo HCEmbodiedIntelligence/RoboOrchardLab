@@ -895,6 +895,8 @@ def test_x1l_profile_unordered_joints_base_link_three_cameras_and_hands(
     )
     node._relay.ready = lambda window: True
     node._sync_control()
+    # DAgger output stays blocked until HC broadcasts protection limits.
+    node.apply_motion_limits(client.OFFLINE_MOTION_LIMITS, "test")
     node.limiter.reset(projected[:14])
     node._native_actions = np.r_[projected[:7], 0.8, projected[7:14], 0.2][
         None, :

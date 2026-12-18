@@ -587,7 +587,10 @@ class TestObservationAndConfiguration:
         )
         assert config.inference_hz == 15.0
         assert config.state_timeout_s == 0.6
-        assert config.first_point_jump_rad == 4.0
+        assert not hasattr(config, "first_point_jump_rad")
+        assert not hasattr(config, "max_arm_velocity_rad_s")
+        assert not hasattr(config, "max_arm_acceleration_rad_s2")
+        assert not hasattr(config, "max_target_error_rad")
 
     def test_competing_publisher_filter_excludes_only_self(self):
         infos = [

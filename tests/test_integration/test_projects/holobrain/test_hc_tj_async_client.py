@@ -21,7 +21,6 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
-from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -48,9 +47,12 @@ class TestContinuousExecution:
         node = ros.create(
             config(
                 enable_control=True,
-                max_arm_velocity_rad_s=0.25,
-                max_arm_acceleration_rad_s2=1.0,
             )
+        )
+        use_limits(
+            node,
+            max_arm_velocity_rad_s=0.25,
+            max_arm_acceleration_rad_s2=1.0,
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         node._reset_complete = True
@@ -91,9 +93,12 @@ class TestContinuousExecution:
             config(
                 enable_control=True,
                 inference_hz=inference_hz,
-                max_arm_velocity_rad_s=0.25,
-                max_arm_acceleration_rad_s2=1.0,
             )
+        )
+        use_limits(
+            node,
+            max_arm_velocity_rad_s=0.25,
+            max_arm_acceleration_rad_s2=1.0,
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         feedback(node, ros)
@@ -135,9 +140,12 @@ class TestContinuousExecution:
         node = ros.create(
             config(
                 enable_control=True,
-                max_arm_velocity_rad_s=0.25,
-                max_arm_acceleration_rad_s2=1.0,
             )
+        )
+        use_limits(
+            node,
+            max_arm_velocity_rad_s=0.25,
+            max_arm_acceleration_rad_s2=1.0,
         )
         feedback(node, ros)
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -458,21 +466,61 @@ def ros(monkeypatch):
         node.destroy_node()
 
 
-def send_state(node, ros, state="AUTO", epoch=1, dagger_enabled=True):
-    msg = ros.Message()
-    msg.data = json.dumps(
-        dict(
-            controller_instance_id="hc",
-            session_id="session",
-            epoch=epoch,
-            sequence=epoch,
-            state=state,
-            phase="grant" if state == "AUTO" else "revoke",
-            source="motion",
-            dagger_enabled=dagger_enabled,
-            published_stamp_ns=node.now_ns,
-        )
+# Mirrors the pre-merge DAgger defaults (profile velocity cap 3 rad/s,
+# 3 rad/s^2, 4 rad handoff jump, 0.30 rad tracking) now broadcast by HC.
+DEFAULT_TEST_MOTION_LIMITS = {
+    "first_point_jump_rad": 4.0,
+    "max_target_error_rad": 0.30,
+    "max_arm_velocity_rad_s": 3.0,
+    "max_arm_acceleration_rad_s2": 3.0,
+}
+
+
+def use_limits(node, **overrides):
+    """Install limits as the downstream HC service would broadcast them.
+
+    Later send_state calls re-broadcast the node's active limits.
+    """
+    limits = {**DEFAULT_TEST_MOTION_LIMITS, **overrides}
+    node.apply_motion_limits(client.MotionLimits(**limits), "test")
+    return limits
+
+
+def send_state(
+    node,
+    ros,
+    state="AUTO",
+    epoch=1,
+    dagger_enabled=True,
+    motion_limits=None,
+):
+    """Publish one HC ownership snapshot.
+
+    motion_limits=None re-broadcasts the node's active limits (or the
+    defaults before any were installed); False omits the field.
+    """
+    payload = dict(
+        controller_instance_id="hc",
+        session_id="session",
+        epoch=epoch,
+        sequence=epoch,
+        state=state,
+        phase="grant" if state == "AUTO" else "revoke",
+        source="motion",
+        dagger_enabled=dagger_enabled,
+        published_stamp_ns=node.now_ns,
     )
+    if motion_limits is None:
+        active = node.motion_limits
+        motion_limits = (
+            active.as_dict()
+            if active is not None
+            else dict(DEFAULT_TEST_MOTION_LIMITS)
+        )
+    if motion_limits is not False:
+        payload["motion_limits"] = motion_limits
+    msg = ros.Message()
+    msg.data = json.dumps(payload)
     node._on_ownership(msg)
 
 
@@ -489,18 +537,18 @@ class TestFeedbackRecovery:
     ):
         clock = [100.0]
         monkeypatch.setattr(client.time, "monotonic", lambda: clock[0])
-        profile = replace(client.X1_REAL, dagger_arm_velocity_rad_s=1.0)
-        assert client.X1_REAL.dagger_arm_velocity_rad_s == 3.0
         node = ros.create(
             config(
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_velocity_rad_s=2.0,
-                max_arm_acceleration_rad_s2=1.0,
-                first_point_jump_rad=1.0,
-                robot_profile=profile,
             )
+        )
+        use_limits(
+            node,
+            max_arm_velocity_rad_s=1.0,
+            max_arm_acceleration_rad_s2=1.0,
+            first_point_jump_rad=1.0,
         )
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         measured = q.copy()
@@ -552,9 +600,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
         safe = np.tile(np.r_[q[:7], 0, q[7:14], 0], (64, 1))
         far = safe.copy()
@@ -621,9 +669,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         send_state(node, ros)
         feedback(node, ros)
         node._native_actions = np.zeros((12, 16))
@@ -655,9 +703,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         send_state(node, ros)
         feedback(node, ros)
         node._native_actions = np.zeros((12, 16))
@@ -760,9 +808,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         node._pause_feedback(client._FeedbackTimingError("test timing"))
         for _ in range(60):
             clock[0] += 0.02
@@ -793,9 +841,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         send_state(node, ros)
         feedback(node, ros)
         node.now_ns += 700_000_000
@@ -818,9 +866,9 @@ class TestFeedbackRecovery:
                 enable_control=True,
                 enable_dagger=True,
                 control_token="x" * 16,
-                max_arm_acceleration_rad_s2=1.0,
             )
         )
+        use_limits(node, max_arm_acceleration_rad_s2=1.0)
         send_state(node, ros)
         node._pause_feedback(client._FeedbackTimingError("timing"))
         node.now_ns += 1_000_000
@@ -1110,7 +1158,8 @@ def test_queued_feedback_cannot_reseed_limiter(config, ros):
 
 
 def test_trimmed_jump_reports_joint_and_raw_prediction(config, ros):
-    node = ros.create(config(enable_control=True, first_point_jump_rad=0.3))
+    node = ros.create(config(enable_control=True))
+    use_limits(node, first_point_jump_rad=0.3)
     feedback(node, ros)
     q = np.asarray(DEFAULT_JOINT_POSITIONS)
     actions = np.tile(np.r_[q[:7], 0, q[7:14], 0], (12, 1))
@@ -1141,10 +1190,10 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=0.6,
                 camera_timeout_s=camera_timeout,
             )
         )
+        use_limits(node, first_point_jump_rad=0.6)
         send_state(node, ros)
         node.now_ns += 1
         send_state(node, ros, "HOLD", 2)
@@ -1192,7 +1241,7 @@ class TestDaggerBoundary:
                 node.config.robot_profile.joint_command
             ].messages
             step = (
-                node.config.max_arm_acceleration_rad_s2
+                node.motion_limits.max_arm_acceleration_rad_s2
                 / node.config.control_hz**2
             )
             assert output[0].position[3] == pytest.approx(joints[3] - step)
@@ -1208,9 +1257,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=0.6,
             )
         )
+        use_limits(node, first_point_jump_rad=0.6)
         send_state(node, ros, "HOLD")
         node.now_ns += 1
         send_state(node, ros, "AUTO", 2)
@@ -1284,9 +1333,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=2.0,
             )
         )
+        use_limits(node, first_point_jump_rad=2.0)
         send_state(node, ros)
         feedback(node, ros)
         q = np.array(DEFAULT_JOINT_POSITIONS)
@@ -1338,9 +1387,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=2.0,
             )
         )
+        use_limits(node, first_point_jump_rad=2.0)
         send_state(node, ros, dagger_enabled=dagger_enabled)
         feedback(node, ros)
         q = np.array(DEFAULT_JOINT_POSITIONS)
@@ -1361,9 +1410,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=2.0,
             )
         )
+        use_limits(node, first_point_jump_rad=2.0)
         send_state(node, ros)
         node._native_actions = np.ones((4, 16))
         node.now_ns += 1
@@ -1496,9 +1545,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=2.0,
             )
         )
+        use_limits(node, first_point_jump_rad=2.0)
         node._reset_complete = False
         feedback(node, ros)
         node._control_tick()
@@ -1579,9 +1628,9 @@ class TestDaggerBoundary:
                 enable_dagger=True,
                 control_token="x" * 16,
                 enable_control=True,
-                first_point_jump_rad=2.0,
             )
         )
+        use_limits(node, first_point_jump_rad=2.0)
         send_state(node, ros)
         feedback(node, ros)
         q = np.asarray(DEFAULT_JOINT_POSITIONS)
@@ -1712,9 +1761,6 @@ class TestCommandLine:
                 "request_timeout_s": 10.0,
                 "camera_timeout_s": 2.0,
                 "state_timeout_s": 0.5,
-                "max_arm_velocity_rad_s": 2.5,
-                "max_arm_acceleration_rad_s2": 0.5,
-                "first_point_jump_rad": 0.4,
             },
         ],
     )
@@ -1726,7 +1772,6 @@ class TestCommandLine:
             "HC_TJ_INFERENCE_HZ",
             "HC_TJ_CONTROL_HZ",
             "HC_TJ_STATE_TIMEOUT_S",
-            "HC_TJ_FIRST_POINT_JUMP_RAD",
         ):
             monkeypatch.delenv(env_key, raising=False)
         argv = [
@@ -1755,13 +1800,11 @@ class TestCommandLine:
             control_token="e" * 16,
             inference_hz=12.0,
             state_timeout_s=0.45,
-            first_point_jump_rad=0.6,
         )
         monkeypatch.setenv("HC_TJ_GATEWAY_TOKEN", "g" * 16)
         monkeypatch.setenv("HC_TJ_CONTROL_TOKEN", expected.control_token)
         monkeypatch.setenv("HC_TJ_INFERENCE_HZ", "12.0")
         monkeypatch.setenv("HC_TJ_STATE_TIMEOUT_S", "0.45")
-        monkeypatch.setenv("HC_TJ_FIRST_POINT_JUMP_RAD", "0.6")
         argv = [
             "client",
             "--server-url",
@@ -1784,8 +1827,6 @@ class TestCommandLine:
                 "10.0",
                 "--state-timeout-s",
                 "0.8",
-                "--first-point-jump-rad",
-                "0.8",
             ]
         )
         assert client._parse_args() == config(
@@ -1793,8 +1834,133 @@ class TestCommandLine:
             control_token="c" * 16,
             inference_hz=10.0,
             state_timeout_s=0.8,
-            first_point_jump_rad=0.8,
         )
+        # Protection limits belong to the downstream HC control service.
+        for removed_flag in (
+            "--first-point-jump-rad",
+            "--max-target-error-rad",
+            "--max-arm-velocity-rad-s",
+            "--max-arm-acceleration-rad-s2",
+        ):
+            monkeypatch.setattr(sys, "argv", [*argv, removed_flag, "0.5"])
+            with pytest.raises(SystemExit):
+                client._parse_args()
+
+
+class TestDownstreamMotionLimits:
+    def test_dagger_blocks_output_until_complete_ownership_limits(
+        self, config, ros
+    ):
+        node = ros.create(
+            config(
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+            )
+        )
+        assert node.motion_limits is None
+        send_state(node, ros, "AUTO", 1, motion_limits=False)
+        assert node.motion_limits is None
+        assert not node._window_allowed(node._control_window)
+        node._control_tick()
+        assert node._control_wait == "awaiting_robot_motion_limits"
+        assert all(not pub.messages for pub in node.publishers.values())
+
+        node.now_ns += 1
+        partial = dict(DEFAULT_TEST_MOTION_LIMITS)
+        del partial["max_target_error_rad"]
+        send_state(node, ros, "AUTO", 2, motion_limits=partial)
+        assert node.motion_limits is None
+        assert not node._window_allowed(node._control_window)
+
+        node.now_ns += 1
+        broadcast = {
+            "first_point_jump_rad": 0.5,
+            "max_target_error_rad": 0.2,
+            "max_arm_velocity_rad_s": 2.0,
+            "max_arm_acceleration_rad_s2": 1.5,
+        }
+        send_state(node, ros, "AUTO", 3, motion_limits=broadcast)
+        assert node.motion_limits.as_dict() == broadcast
+        assert node._motion_limits_source == "robot_ownership"
+        assert node._window_allowed(node._control_window)
+        assert node._tracking_limit_rad == pytest.approx(0.2)
+        assert node.limiter.max_velocity_rad_s == pytest.approx(2.0)
+        assert node.limiter.max_acceleration_rad_s2 == pytest.approx(1.5)
+
+    def test_ownership_limit_updates_apply_mid_session(self, config, ros):
+        node = ros.create(
+            config(
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+            )
+        )
+        send_state(node, ros)
+        assert node.limiter.max_velocity_rad_s == pytest.approx(3.0)
+        node.now_ns += 1
+        send_state(
+            node,
+            ros,
+            motion_limits={
+                **DEFAULT_TEST_MOTION_LIMITS,
+                "max_arm_velocity_rad_s": 0.5,
+            },
+        )
+        assert node.limiter.max_velocity_rad_s == pytest.approx(0.5)
+        # A later snapshot without the field keeps the last complete set.
+        node.now_ns += 1
+        send_state(node, ros, motion_limits=False)
+        assert node.limiter.max_velocity_rad_s == pytest.approx(0.5)
+
+    def test_invalid_ownership_limits_close_the_gate(self, config, ros):
+        node = ros.create(
+            config(
+                enable_dagger=True,
+                control_token="x" * 16,
+                enable_control=True,
+            )
+        )
+        send_state(node, ros)
+        assert node._gate.state()["allowed"]
+        node.now_ns += 1
+        send_state(
+            node,
+            ros,
+            motion_limits={
+                **DEFAULT_TEST_MOTION_LIMITS,
+                "max_arm_velocity_rad_s": -1.0,
+            },
+        )
+        assert not node._gate.state()["allowed"]
+        assert node.limiter.max_velocity_rad_s == pytest.approx(3.0)
+
+    def test_without_downstream_service_offline_limits_apply(
+        self, config, ros
+    ):
+        node = ros.create(config(enable_control=True))
+        assert node.motion_limits == client.OFFLINE_MOTION_LIMITS
+        assert node._window_allowed("")
+        # Tracking protection is DAgger-only, as before the merge.
+        assert node._tracking_limit_rad is None
+        assert node.limiter.max_velocity_rad_s == pytest.approx(10.0)
+        assert node.limiter.max_acceleration_rad_s2 == pytest.approx(3.0)
+        use_limits(node, first_point_jump_rad=1.0)
+        assert node.motion_limits.first_point_jump_rad == 1.0
+        assert node._tracking_limit_rad is None
+
+    def test_motion_limits_reject_invalid_values(self):
+        with pytest.raises(ValueError, match="max_arm_velocity_rad_s"):
+            client.MotionLimits(
+                **{
+                    **DEFAULT_TEST_MOTION_LIMITS,
+                    "max_arm_velocity_rad_s": float("nan"),
+                }
+            )
+        with pytest.raises(ValueError, match="first_point_jump_rad"):
+            client.MotionLimits(
+                **{**DEFAULT_TEST_MOTION_LIMITS, "first_point_jump_rad": True}
+            )
 
 
 class TestX1LRealMultiCameraAndWaist:
@@ -1966,7 +2132,7 @@ class TestX1LRealMultiCameraAndWaist:
         assert cmd.name == list(profile.control_joints)
         waist_cmd = np.asarray(cmd.position[14:])
         # Waist targets pass through the rate limiter like the arms.
-        step = cfg.max_arm_velocity_rad_s / cfg.control_hz
+        step = node.motion_limits.max_arm_velocity_rad_s / cfg.control_hz
         assert np.all(np.abs(waist_cmd) <= step + 1e-9)
         assert np.all(np.sign(waist_cmd) == np.sign(waist_target))
 

@@ -49,11 +49,11 @@ HoloBrain /hc_teleop/joint_cmd* ──DDS──> HC 中间件安全仲裁 ──
 | `HC_TJ_PYTHON` / `HC_TJ_CONDA_ENV` | `holobrain` 环境 Python | Python 解释器与 Conda 环境名 |
 | `HC_TJ_INFERENCE_PREFIX` | 自动优先 `hc_tj`，否则回退 `dev_test` | 匹配模型目录下的 `<prefix>.config.json` |
 | `HC_TJ_INFERENCE_PORT` | `2000` | 本机 `inference_server.py` 监听端口 |
-| `HC_TJ_ROBOT_TYPE` | `X1_REAL` | 客户端 `--robot-type`（从 `LIVE_ROBOT_PROFILES` 选择） |
+| `HC_TJ_ROBOT_TYPE` | 机器人 IP 为 `192.168.8.10` 时 `X1L_REAL`，否则 `X1_REAL` | 客户端 `--robot-type`（从 `LIVE_ROBOT_PROFILES` 选择） |
 | `HC_TJ_URDF_PATH` | `profile.urdf` | 覆盖客户端读取关节限位的 URDF 路径 |
 | `HC_TJ_DEPTH_UNITS_PER_METER` | `1000` | `16UC1` 深度转米的除数 |
 | `HC_TJ_INFERENCE_HZ` / `HC_TJ_CONTROL_HZ` | `15.0` / `100.0` | 覆盖客户端慢环推理频率与快环发布频率 |
-| `HC_TJ_STATE_TIMEOUT_S` / `HC_TJ_FIRST_POINT_JUMP_RAD` | `0.6` / `2.0` | 覆盖关节反馈超时秒数与交接点跳变阈值（`rad`） |
+| `HC_TJ_STATE_TIMEOUT_S` | `0.6` | 覆盖关节反馈超时秒数 |
 | `HC_TJ_CONTROL_TOKEN_FILE` | `~/.config/holobrain/hc_tj_control_token` | 自动生成并复用 `≥16` 字符 Bearer 控制令牌 |
 
 启动脚本执行顺序：推导有线路由并生成 `runtime/holobrain_ros/fastdds_inference_profile.xml`（若未显式设置 `FASTRTPS_DEFAULT_PROFILES_FILE`）→ 首次 NTP 时钟预检 → 启动受控模式 `inference_server.py --require_control true` → 模型就绪后二次 NTP 预检 → 启动 `hc_tj_async_client.py --enable-dagger --enable-control`。
@@ -66,5 +66,5 @@ HoloBrain /hc_teleop/joint_cmd* ──DDS──> HC 中间件安全仲裁 ──
 - **发布控制**：本体 `/hc_teleop/joint_cmd`（17 轴：`Joint1_R..7_R, Joint1_L..7_L, leg_1, leg_2, zhi`），左右手 `/hc_teleop/joint_cmd_finger_right` 与 `/hc_teleop/joint_cmd_finger_left`（每侧 10 个灵巧手目标角 + 末尾 `gripper_bin`，开合度 `≥ 0.5` 时 `gripper_bin = 1.0`，否则 `0.0`）。
 
 **门控与日志诊断**：
-- 未授权时模型仍持续预热推理，但仅当 HC Dashboard 开启程序控制、权属状态为 `AUTO` + `phase="grant"` + `source="motion"` 且 `10 Hz` 控制心跳有效时，客户端才向 `/hc_teleop/*` 发布指令；DAgger 模式下双臂速度上限自动收紧至 `3.0 rad/s`，实测跟踪误差上限为 `0.30 rad`。
+- 未授权时模型仍持续预热推理，但仅当 HC Dashboard 开启程序控制、权属状态为 `AUTO` + `phase="grant"` + `source="motion"` 且 `10 Hz` 控制心跳有效时，客户端才向 `/hc_teleop/*` 发布指令；DAgger 模式下的保护参数（交接点跳变 `first_point_jump_rad`、跟踪误差 `max_target_error_rad`、关节速度 `max_arm_velocity_rad_s`、加速度 `max_arm_acceleration_rad_s2`）只由 HC 中间件配置，并随权属消息 `motion_limits` 下发；客户端收到完整的一组前不会发布指令（`control_wait=awaiting_robot_motion_limits`），生效值见日志 `[motion-limits-synced]` 与 `[motion-diag].motion_limits`。
 - `runtime/holobrain_ros/client_*.log` 每秒输出一行 `[motion-diag]`：可重点观察 `hz`（`color`/`depth`/`joints`/`requests`/`completed`/`published`）、`inference_wait`、`control_wait`、`feedback_pause`、`fault` 以及 `counts.right_hand_close_ticks` / `counts.left_hand_close_ticks`（当秒 `gripper_bin == 1.0` 的发布拍数），并与 HC 仲裁后的 `/action/{right_hand,left_hand}/joint_states` 对照。

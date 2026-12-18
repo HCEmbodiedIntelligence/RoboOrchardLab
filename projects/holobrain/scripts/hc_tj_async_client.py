@@ -70,13 +70,17 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     validate_inference_response,
 )
 from projects.holobrain.scripts.hc_tj_control import (  # noqa: E402
+    MOTION_LIMIT_KEYS,
     ControlRelay,
+    MotionLimits,
     RobotControlGate,
 )
 
 __all__ = [
     "HC_TJ_JOINT_NAMES",
     "HcTjAsyncClientConfig",
+    "MotionLimits",
+    "OFFLINE_MOTION_LIMITS",
     "ObservationBuffer",
     "main",
 ]
@@ -84,6 +88,20 @@ __all__ = [
 _RESET_POSITION_TOLERANCE_RAD = 0.02
 _MAX_CONSECUTIVE_DAGGER_JUMPS = 3
 _COMPETING_PUBLISHER_CHECK_INTERVAL_S = 0.1
+
+OFFLINE_MOTION_LIMITS = MotionLimits(
+    first_point_jump_rad=4.0,
+    max_target_error_rad=0.30,
+    max_arm_velocity_rad_s=10.0,
+    max_arm_acceleration_rad_s2=3.0,
+)
+"""Local limits used only without the downstream HC control service.
+
+Dry-run, offline replay, and simulation (``enable_dagger=False``) start
+with these; ``max_target_error_rad`` is unused there because tracking
+protection is DAgger-only. DAgger control ignores them and waits for
+``ownership["motion_limits"]``.
+"""
 
 
 class _FeedbackTimingError(ValueError):
@@ -95,8 +113,13 @@ class HcTjAsyncClientConfig:
     """Configure the HC-TJ observation, inference, and control boundaries.
 
     robot_profile supplies ROS topics, message types, body joint layout,
-    hand command format, and DAgger safety bounds. The first camera
-    supplies the head RGB-D streams used for inference.
+    and hand command format. Arm protection limits (first-point jump,
+    target tracking error, velocity, acceleration) are not configured
+    here: with enable_dagger they come from the downstream HC control
+    service in ``ownership["motion_limits"]`` and command output stays
+    blocked until a complete set arrives; otherwise OFFLINE_MOTION_LIMITS
+    apply. The first camera supplies the head RGB-D streams used for
+    inference.
     ownership_topic overrides the profile's DAgger control-ownership topic
     when explicitly provided.
     Hands use command-derived estimates, including with DAgger.
@@ -119,10 +142,6 @@ class HcTjAsyncClientConfig:
     request_timeout_s: float = 30.0
     camera_timeout_s: float = 1.0
     state_timeout_s: float = 0.6
-    max_arm_velocity_rad_s: float = 10
-    max_arm_acceleration_rad_s2: float = 3
-    """Command acceleration bound retained across chunks, in rad/s²."""
-    first_point_jump_rad: float = 4.0
     latency_ewma_alpha: float = 0.1
     robot_profile: RobotProfile = X1_REAL
     ownership_topic: str = ""
@@ -179,14 +198,6 @@ class HcTjAsyncClientConfig:
             )
         if self.camera_timeout_s <= 0 or self.state_timeout_s <= 0:
             raise ValueError("camera and state timeouts must be positive")
-        for value, label in (
-            (self.max_arm_velocity_rad_s, "arm velocity"),
-            (self.max_arm_acceleration_rad_s2, "arm acceleration"),
-        ):
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f"{label} must be finite and positive")
-        if self.first_point_jump_rad <= 0:
-            raise ValueError("first_point_jump_rad must be positive")
         if not 0 < self.latency_ewma_alpha <= 1:
             raise ValueError("latency_ewma_alpha must be in (0, 1]")
         profile = self.robot_profile
@@ -719,20 +730,24 @@ class _HcTjAsyncNode:
             )
             lower = np.concatenate((lower, waist_lower))
             upper = np.concatenate((upper, waist_upper))
-        arm_velocity = config.max_arm_velocity_rad_s
-        if (
-            config.enable_dagger
-            and profile.dagger_arm_velocity_rad_s is not None
-        ):
-            arm_velocity = min(arm_velocity, profile.dagger_arm_velocity_rad_s)
-        self._tracking_limit_rad = (
-            profile.dagger_tracking_limit_rad if config.enable_dagger else None
+        # DAgger protection limits are owned by the downstream HC control
+        # service (robot middleware ros.intervention) and arrive in
+        # ownership["motion_limits"]; output stays blocked until they do.
+        # Without that service (dry-run, offline replay, simulation) the
+        # local OFFLINE_MOTION_LIMITS apply.
+        initial_limits = (
+            OFFLINE_MOTION_LIMITS if not config.enable_dagger else None
         )
+        bootstrap = initial_limits or OFFLINE_MOTION_LIMITS
+        self._motion_limits: MotionLimits | None = None
+        self._motion_limits_source = "awaiting_robot_ownership"
+        self._motion_limits_warning = ""
+        self._tracking_limit_rad: float | None = None
         self.limiter = ArmCommandLimiter(
             lower,
             upper,
-            arm_velocity,
-            max_acceleration_rad_s2=config.max_arm_acceleration_rad_s2,
+            bootstrap.max_arm_velocity_rad_s,
+            max_acceleration_rad_s2=bootstrap.max_arm_acceleration_rad_s2,
         )
         self._default_joint_positions = (
             np.asarray(profile.default_joint_positions, dtype=np.float64)
@@ -748,6 +763,10 @@ class _HcTjAsyncNode:
                 "default body posture is outside the URDF joint limits"
             )
         self._lock = threading.RLock()
+        if initial_limits is not None:
+            self._install_motion_limits(
+                initial_limits, "local_offline_defaults"
+            )
         # One inference plus at most one server-suppressed observation while
         # an invalidated inference is still finishing.
         self._worker = ThreadPoolExecutor(max_workers=2)
@@ -962,16 +981,13 @@ class _HcTjAsyncNode:
             "[motion-limits] "
             + json.dumps(
                 {
-                    "arm_velocity_rad_s": arm_velocity,
-                    "configured_arm_velocity_rad_s": (
-                        config.max_arm_velocity_rad_s
+                    "source": self._motion_limits_source,
+                    "active": self._motion_limits_summary(),
+                    "ownership_topic": (
+                        config.ownership_topic
+                        if config.enable_dagger
+                        else None
                     ),
-                    "tracking_limit_rad": self._tracking_limit_rad,
-                    "arm_acceleration_rad_s2": (
-                        config.max_arm_acceleration_rad_s2
-                    ),
-                    "step_rad": arm_velocity / config.control_hz,
-                    "first_point_jump_rad": config.first_point_jump_rad,
                     "control_hz": config.control_hz,
                     "inference_hz": config.inference_hz,
                     "state_timeout_s": config.state_timeout_s,
@@ -991,9 +1007,17 @@ class _HcTjAsyncNode:
         with self._lock:
             return self._fault
 
+    @property
+    def motion_limits(self) -> MotionLimits | None:
+        """Return the active protection limits, or None before DAgger sync."""
+        with self._lock:
+            return self._motion_limits
+
     def _window_allowed(self, window: str) -> bool:
         return not self.config.enable_dagger or (
-            self._gate.allows(window) and self._relay.ready(window)
+            self._motion_limits is not None
+            and self._gate.allows(window)
+            and self._relay.ready(window)
         )
 
     def _latch_fault(self, reason: str) -> None:
@@ -1032,6 +1056,10 @@ class _HcTjAsyncNode:
                 )
                 state = self._gate.state()
                 timing = state["timing"]
+                if timing.get("valid") is True:
+                    self._sync_motion_limits(
+                        state["ownership"].get("motion_limits")
+                    )
                 if (
                     self.config.enable_control
                     and self.config.enable_dagger
@@ -1096,6 +1124,79 @@ class _HcTjAsyncNode:
         except (ValueError, TypeError, KeyError):
             self._gate.invalidate("invalid ownership state")
         self._sync_control()
+
+    def _sync_motion_limits(self, remote: Any) -> None:
+        """Adopt protection limits broadcast in ownership["motion_limits"].
+
+        Only complete broadcasts activate; an incomplete one leaves the
+        previous limits (or the DAgger output block) in place and is logged
+        once per distinct payload.
+        """
+        limits = MotionLimits.from_mapping(remote)
+        if limits is None:
+            if remote:
+                missing = sorted(
+                    key for key in MOTION_LIMIT_KEYS if remote.get(key) is None
+                )
+                warning = f"incomplete motion_limits; missing {missing}"
+                if warning != self._motion_limits_warning:
+                    self._motion_limits_warning = warning
+                    self.get_logger().warning(f"[motion-limits] {warning}")
+            return
+        self._motion_limits_warning = ""
+        self.apply_motion_limits(limits, source="robot_ownership")
+
+    def apply_motion_limits(
+        self, limits: MotionLimits, source: str = "explicit"
+    ) -> None:
+        """Install protection limits for later chunks and command steps.
+
+        DAgger nodes call this for each ownership update carrying complete
+        ``motion_limits``. Offline harnesses (simulation, replay) may call it
+        before spinning to replace ``OFFLINE_MOTION_LIMITS``. The limiter
+        keeps its retained command velocity; new rate limits apply from the
+        next control step and the jump limit from the next accepted chunk.
+        """
+        if self._install_motion_limits(limits, source):
+            self.get_logger().info(
+                "[motion-limits-synced] "
+                + json.dumps(self._motion_limits_summary())
+            )
+
+    def _install_motion_limits(
+        self, limits: MotionLimits, source: str
+    ) -> bool:
+        with self._lock:
+            changed = (limits, source) != (
+                self._motion_limits,
+                self._motion_limits_source,
+            )
+            self._motion_limits = limits
+            self._motion_limits_source = source
+            self.limiter.max_velocity_rad_s = limits.max_arm_velocity_rad_s
+            self.limiter.max_acceleration_rad_s2 = (
+                limits.max_arm_acceleration_rad_s2
+            )
+            self._tracking_limit_rad = (
+                limits.max_target_error_rad
+                if self.config.enable_dagger
+                else None
+            )
+            return changed
+
+    def _motion_limits_summary(self) -> dict[str, Any] | None:
+        with self._lock:
+            limits = self._motion_limits
+            if limits is None:
+                return None
+            return {
+                "source": self._motion_limits_source,
+                **limits.as_dict(),
+                "tracking_limit_rad": self._tracking_limit_rad,
+                "step_rad": (
+                    limits.max_arm_velocity_rad_s / self.config.control_hz
+                ),
+            }
 
     def _clear_trajectory(self) -> None:
         """Drop queued output and RTC history under the action lock."""
@@ -1307,13 +1408,15 @@ class _HcTjAsyncNode:
                     self._check_feedback_freshness(feedback_sample)
                     feedback = feedback_sample.value[: self.limiter.dim]
                     include_waist = self.config.predict_waist
+                    limits = self.motion_limits
+                    if limits is None:
+                        # Unreachable while _window_allowed requires limits.
+                        return
                     try:
                         validate_action_chunk(
                             entry_chunk,
                             feedback,
-                            first_point_jump_rad=(
-                                self.config.first_point_jump_rad
-                            ),
+                            first_point_jump_rad=limits.first_point_jump_rad,
                             action_dim=len(self.config.model_joint_names),
                         )
                     except ActionDiscontinuityError as error:
@@ -1496,6 +1599,9 @@ class _HcTjAsyncNode:
                 self._control_wait = "feedback_recovery_requires_manual"
                 return
             if self.config.enable_dagger:
+                if self._motion_limits is None:
+                    self._control_wait = "awaiting_robot_motion_limits"
+                    return
                 state = self._sync_control()
                 if not state["allowed"] or not self._relay.ready(
                     state["window_id"]
@@ -1739,6 +1845,7 @@ class _HcTjAsyncNode:
                     "tracking_error_max_rad": round(
                         self._tracking_error_max_rad, 6
                     ),
+                    "motion_limits": self._motion_limits_summary(),
                     "allowed": state.get("allowed"),
                     "gate_reason": state.get("reason"),
                     "ownership_timing": state.get("timing"),
@@ -1821,18 +1928,6 @@ def _parse_args() -> HcTjAsyncClientConfig:
         type=float,
         default=env_float("HC_TJ_CONTROL_HZ", "control_hz"),
     )
-    parser.add_argument(
-        "--max-arm-velocity-rad-s",
-        type=float,
-        default=defaults["max_arm_velocity_rad_s"],
-        help="Command velocity limit before profile DAgger cap",
-    )
-    parser.add_argument(
-        "--max-arm-acceleration-rad-s2",
-        type=float,
-        default=defaults["max_arm_acceleration_rad_s2"],
-        help="Command acceleration limit retained across inference chunks",
-    )
     parser.add_argument("--allow-competing-publishers", action="store_true")
     parser.add_argument(
         "--inference-hz",
@@ -1853,13 +1948,6 @@ def _parse_args() -> HcTjAsyncClientConfig:
         "--state-timeout-s",
         type=float,
         default=env_float("HC_TJ_STATE_TIMEOUT_S", "state_timeout_s"),
-    )
-    parser.add_argument(
-        "--first-point-jump-rad",
-        type=float,
-        default=env_float(
-            "HC_TJ_FIRST_POINT_JUMP_RAD", "first_point_jump_rad"
-        ),
     )
     options = vars(parser.parse_args())
     profile = LIVE_ROBOT_PROFILES[options.pop("robot_type")]

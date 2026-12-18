@@ -205,8 +205,6 @@ class RobotProfile:
         DEFAULT_X1_JOINT_POSITIONS
     )
     hand_command_mode: HandCommandMode = HandCommandMode.FINGERS_WITH_BINARY
-    dagger_arm_velocity_rad_s: float | None = 3.0
-    dagger_tracking_limit_rad: float | None = 0.30
     finger_links: tuple[tuple[str, ...], tuple[str, ...]] = (
         ("R_ban_Link",),
         ("L_ban_Link",),
