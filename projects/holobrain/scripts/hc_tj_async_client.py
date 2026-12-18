@@ -918,7 +918,7 @@ class _HcTjAsyncNode:
                 extrinsics_qos = (
                     joint_feedback_qos
                     if cam.effective_extrinsics_tolerance_ns is not None
-                    else latched
+                    else latest_reliable
                 )
                 self.create_subscription(
                     TransformStamped,

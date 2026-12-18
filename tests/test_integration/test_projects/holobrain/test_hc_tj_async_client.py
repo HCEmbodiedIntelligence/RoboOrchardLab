@@ -991,6 +991,53 @@ class TestInterfaceConfig:
         )
         assert cfg.control_hz == 100
 
+    def test_transform_stamped_extrinsics_uses_volatile_reliable_qos(
+        self, config, ros
+    ):
+        from dataclasses import replace
+
+        node = ros.create(config())
+        ext_qos = node.subscriptions["/observation/cameras/head/extrinsics"][2]
+        info_qos = node.subscriptions["/observation/cameras/head/camera_info"][
+            2
+        ]
+        assert ext_qos.reliability == "reliable"
+        assert ext_qos.depth == 1
+        assert getattr(ext_qos, "durability", None) != "latched"
+        assert info_qos.durability == "latched"
+
+        cfg_dyn = config()
+        dyn_cam = replace(
+            cfg_dyn.robot_profile.cameras[0],
+            extrinsics_tolerance_ns=50_000_000,
+        )
+        cfg_dyn = replace(
+            cfg_dyn,
+            robot_profile=replace(cfg_dyn.robot_profile, cameras=(dyn_cam,)),
+        )
+        dyn_node = ros.create(cfg_dyn)
+        dyn_qos = dyn_node.subscriptions[
+            "/observation/cameras/head/extrinsics"
+        ][2]
+        assert dyn_qos.reliability == "reliable"
+        assert dyn_qos.depth == 100
+        assert getattr(dyn_qos, "durability", None) != "latched"
+
+        cfg_str = config()
+        str_cam = replace(
+            cfg_str.robot_profile.cameras[0],
+            stamped_pose=None,
+        )
+        cfg_str = replace(
+            cfg_str,
+            robot_profile=replace(cfg_str.robot_profile, cameras=(str_cam,)),
+        )
+        str_node = ros.create(cfg_str)
+        str_ext_qos = str_node.subscriptions[
+            "/observation/cameras/head/extrinsics"
+        ][2]
+        assert str_ext_qos.durability == "latched"
+
     def test_dagger_requires_token_and_v2(self, config):
         with pytest.raises(ValueError, match="control_token"):
             config(enable_dagger=True)
