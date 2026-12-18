@@ -14,7 +14,7 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""HoloBrain HTTP server for the HC-TJ native 30 Hz, 16-axis protocol.
+"""HoloBrain HTTP server for the HC-TJ native 30 Hz protocol (X1 / X1L).
 
 Routes (all under ``/<server_name>``):
 
@@ -24,6 +24,13 @@ Routes (all under ``/<server_name>``):
   ``actions_allowed`` from the control gate.
 
 Routes that do not match the ``require_control`` mode answer HTTP 409.
+
+Requests always carry the head camera (``zhi_to_eye`` is the historical
+name of the reference -> head camera matrix; the reference is ``base_link``
+on X1L). X1L adds ``camera_names`` plus ``{cam}_{color,depth,intrinsic,
+extrinsic}`` per wrist camera and, for 16-DoF models, ``fk_joint_state``.
+Cameras, joint count, and ``fk_joint_state`` are checked against the loaded
+processor (see ``HcTjModelContract``).
 
 Example:
 
@@ -78,6 +85,7 @@ from robo_orchard_core.utils.logging import LoggerManager  # noqa: E402
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HORIZON,
     ACTION_HZ,
+    HcTjModelContract,
     ProtocolError,
     validate_inference_request,
 )
@@ -145,6 +153,36 @@ pipeline = HoloBrainInferencePipeline.load_pipeline(
 )
 pipeline.model.eval()
 logger.info(f"Model server {args.server_name} started on port {args.port}")
+
+
+def _processor_contract(processor: Any) -> HcTjModelContract | None:
+    """Derive the request layout consumed by a loaded HoloBrain processor."""
+    if processor is None:
+        return None
+    from robo_orchard_lab.dataset.hc_tj import ApplyWaistToBaseEgo
+    from robo_orchard_lab.dataset.horizon_manipulation.transforms import (
+        AddItems,
+    )
+
+    joint_dim = None
+    fk_joint_dim = 0
+    for transform in getattr(processor, "transforms", ()):
+        if isinstance(transform, AddItems) and (
+            "joint_mask" in transform.items
+        ):
+            joint_dim = len(transform.items["joint_mask"])
+        elif isinstance(transform, ApplyWaistToBaseEgo):
+            fk_joint_dim = len(transform.waist_joint_id)
+    cam_names = getattr(processor.cfg, "cam_names", None)
+    return HcTjModelContract(
+        cam_names=tuple(cam_names) if cam_names else None,
+        joint_dim=joint_dim,
+        fk_joint_dim=fk_joint_dim,
+    )
+
+
+_model_contract = _processor_contract(getattr(pipeline, "processor", None))
+logger.info(f"Deployed model contract: {_model_contract}")
 
 app = Flask(__name__)
 _pipeline_lock = Lock()
@@ -228,7 +266,8 @@ def _decode_hc_tj_async_request(
         head_color=_load_npy(request_data, "head_color"),
         head_depth=_load_npy(request_data, "head_depth"),
         head_intrinsic_mat=_load_npy(request_data, "head_intrinsic"),
-        zhi_to_eye_mat=_load_npy(request_data, "zhi_to_eye"),
+        # Historical wire name for reference -> head camera.
+        head_ref_to_cam_mat=_load_npy(request_data, "zhi_to_eye"),
         current_state=_load_npy(request_data, "current_state"),
         joint_names=joint_names,
         instruction=request_data["instruction"],
@@ -244,6 +283,7 @@ def _decode_hc_tj_async_request(
             else None
         ),
         delay_horizon=_form_int(request_data, "delay_horizon"),
+        contract=_model_contract,
     )
     remaining = validated.remaining_actions
     return (
@@ -256,8 +296,8 @@ def _decode_hc_tj_async_request(
                 cam: obs.intrinsic_mat
                 for cam, obs in validated.cameras.items()
             },
-            t_world2cam={
-                cam: obs.world_to_cam_mat
+            t_world2cam={  # T_world2cam: reference -> camera.
+                cam: obs.ref_to_cam_mat
                 for cam, obs in validated.cameras.items()
             },
             instruction=validated.instruction,

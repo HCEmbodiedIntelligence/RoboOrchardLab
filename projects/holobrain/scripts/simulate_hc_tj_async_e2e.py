@@ -71,7 +71,7 @@ if str(_CONFIG_DIR) not in sys.path:
 
 # Importing hc_tj_mcap_profiles puts the repository root on sys.path.
 from hc_tj_mcap_profiles import (  # noqa: E402
-    CONFIG_ROBOT_PROFILES,
+    ROBOT_PROFILES,
     RobotProfile,
 )
 
@@ -181,31 +181,30 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _resolve_dataset(name: str) -> DatasetSpec:
-    """Resolve a registered config name into paths, profile, and joints."""
+    """Resolve a registered config name into paths, profile, and joints.
+
+    The simulator drives one head camera from a default posture, so only
+    X1-family entries are supported.
+    """
     # Config modules need torch/pytorch_kinematics, so import them lazily.
     import config_hc_tj_ro_dataset as ro_config
-    import config_hc_tj_task_progress_dataset as progress_config
-    import config_x1l_dataset as x1l_config
 
-    registry = {
-        **ro_config.dataset_config,
-        **progress_config.dataset_config,
-        **x1l_config.dataset_config,
-    }
+    registry = ro_config.hc_tj_dataset_registry()
     if name not in registry:
         raise ValueError(
             f"Unknown dataset {name!r}; available: {sorted(registry)}"
         )
     entry = registry[name]
+    profile = ROBOT_PROFILES[entry["robot_type"]]
+    if profile.default_joint_positions is None or len(profile.cameras) != 1:
+        raise ValueError(
+            f"profile {profile.name} is not simulated: the simulator needs "
+            "one head camera and default_joint_positions (X1 family)"
+        )
     paths = ro_config._expand_ro_data_paths(entry["data_paths"])
     if not paths:
         raise FileNotFoundError(f"No RODataset under {entry['data_paths']}")
-    return DatasetSpec(
-        name,
-        paths,
-        CONFIG_ROBOT_PROFILES[entry["robot_type"]],
-        tuple(entry["joint_names"]),
-    )
+    return DatasetSpec(name, paths, profile, tuple(entry["joint_names"]))
 
 
 def _simulation_profile(profile: RobotProfile) -> RobotProfile:
@@ -215,11 +214,6 @@ def _simulation_profile(profile: RobotProfile) -> RobotProfile:
     ``hc_robot_camera_extrinsics/v1`` strings, so a camera with a JSON
     fallback uses that fallback layout.
     """
-    if profile.default_joint_positions is None:
-        raise ValueError(
-            f"profile {profile.name} has no default_joint_positions to start "
-            "the simulated robot from"
-        )
     camera = profile.cameras[0]
     camera = replace(
         camera.json_fallback or camera,

@@ -35,7 +35,6 @@ from projects.holobrain.configs.hc_tj_mcap_profiles import (
     X1,
     X1_REAL,
     X1L,
-    X1L_20DOF_REAL,
     X1L_REAL,
     HandCommandMode,
 )
@@ -43,6 +42,7 @@ from projects.holobrain.scripts import hc_tj_async_client as client
 from projects.holobrain.scripts.hc_tj_async_core import (
     ARM_JOINT_NAMES,
     CONTROL_JOINT_NAMES,
+    HC_TJ_JOINT_NAMES,
     LEFT_HAND_JOINT_NAMES,
     RIGHT_HAND_JOINT_NAMES,
     base_to_zhi_transform,
@@ -538,12 +538,7 @@ def test_live_profile_only_changes_command_topics() -> None:
     )
     assert X1_REAL.command_topics == expected_topics
     assert X1L_REAL.command_topics == expected_topics
-    assert X1L_20DOF_REAL.command_topics == expected_topics
-    assert set(LIVE_ROBOT_PROFILES) == {
-        "X1_REAL",
-        "X1L_REAL",
-        "X1L_20DOF_REAL",
-    }
+    assert set(LIVE_ROBOT_PROFILES) == {"X1_REAL", "X1L_REAL"}
     assert (
         replace(
             X1_REAL,
@@ -566,6 +561,20 @@ def test_live_profile_only_changes_command_topics() -> None:
     )
     assert X1_REAL.name not in conv.profiles.ROBOT_PROFILES
     assert X1L_REAL.name not in conv.profiles.ROBOT_PROFILES
+
+
+def test_waist_prediction_is_a_model_choice_not_a_profile() -> None:
+    waist = ("JGJ_Joint", "QGJ_Joint", "YGJ_Joint", "QG_Joint")
+    assert X1L.waist_fk_joints == waist
+    assert X1L.model_joint_names() == HC_TJ_JOINT_NAMES
+    assert X1L.model_joint_names(predict_waist=True)[16:] == waist
+    assert X1L.fk_joint_names() == waist
+    assert X1L.fk_joint_names(predict_waist=True) == ()
+    # X1's leg_1/leg_2/zhi only re-express head extrinsics in zhi_Link.
+    assert X1.waist_fk_joints == ()
+    assert X1.fk_joint_names() == ()
+    with pytest.raises(ValueError, match="cannot predict the waist"):
+        X1.model_joint_names(predict_waist=True)
 
 
 def test_client_config_defaults_and_cli_options(

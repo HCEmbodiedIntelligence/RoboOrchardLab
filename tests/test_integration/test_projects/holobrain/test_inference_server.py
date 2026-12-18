@@ -30,6 +30,7 @@ import torch
 from projects.holobrain.scripts.hc_tj_async_core import (
     HC_TJ_JOINT_NAMES,
     X1L_JOINT_NAMES,
+    HcTjModelContract,
 )
 
 SCRIPT_PATH = (
@@ -320,6 +321,12 @@ class InferenceServerScriptTest(unittest.TestCase):
         )
         self.assertEqual(model_input.fk_joint_state.shape, (4,))
 
+        # The loaded X1L 16-DoF processor requires the measured waist.
+        module._model_contract = HcTjModelContract(
+            cam_names=("head", "left_wrist", "right_wrist"),
+            joint_dim=16,
+            fk_joint_dim=4,
+        )
         req_missing_fk = self._valid_async_request()
         req_missing_fk["camera_names"] = json.dumps(
             ["head", "left_wrist", "right_wrist"]
@@ -343,9 +350,50 @@ class InferenceServerScriptTest(unittest.TestCase):
         req20 = self._valid_async_request()
         req20["joint_names"] = json.dumps(X1L_JOINT_NAMES)
         req20["current_state"] = self._npy(np.zeros(20, dtype=np.float32))
+        with self.assertRaisesRegex(ValueError, "cameras"):
+            module._decode_hc_tj_async_request(req20)
+
+        module._model_contract = None
+        req20 = self._valid_async_request()
+        req20["joint_names"] = json.dumps(X1L_JOINT_NAMES)
+        req20["current_state"] = self._npy(np.zeros(20, dtype=np.float32))
         output20 = module._infer_hc_tj_async(req20)
         self.assertEqual(np.asarray(output20["actions"]).shape, (64, 20))
         self.assertEqual(output20["joint_names"], list(X1L_JOINT_NAMES))
+
+    def test_derives_contract_from_loaded_processor(self):
+        from robo_orchard_lab.dataset.hc_tj import ApplyWaistToBaseEgo
+        from robo_orchard_lab.dataset.horizon_manipulation.transforms import (
+            AddItems,
+        )
+
+        module = _load_script_module()
+        self.assertIsNone(module._model_contract)
+
+        waist_fk = ApplyWaistToBaseEgo.__new__(ApplyWaistToBaseEgo)
+        waist_fk.waist_joint_id = [12, 13, 14, 15]
+        processor = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(
+                cam_names=["head", "left_wrist", "right_wrist"]
+            ),
+            transforms=[AddItems(joint_mask=[True] * 16), waist_fk],
+        )
+        self.assertEqual(
+            module._processor_contract(processor),
+            HcTjModelContract(
+                cam_names=("head", "left_wrist", "right_wrist"),
+                joint_dim=16,
+                fk_joint_dim=4,
+            ),
+        )
+        x1_processor = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(cam_names=["head"]),
+            transforms=[AddItems(joint_mask=[True] * 16)],
+        )
+        module._model_contract = module._processor_contract(x1_processor)
+        request = self._valid_async_request()
+        model_input, _ = module._decode_hc_tj_async_request(request)
+        self.assertIsNone(model_input.fk_joint_state)
 
 
 if __name__ == "__main__":

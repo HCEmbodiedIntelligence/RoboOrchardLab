@@ -38,6 +38,7 @@ __all__ = [
     "HC_TJ_JOINT_NAMES",
     "HcTjCameraObservation",
     "HcTjInferenceRequest",
+    "HcTjModelContract",
     "LEFT_HAND_CLOSED",
     "LEFT_HAND_JOINT_NAMES",
     "LEFT_HAND_OPEN",
@@ -50,6 +51,7 @@ __all__ = [
     "X1L_WAIST_JOINT_NAMES",
     "arm_actions",
     "base_to_zhi_transform",
+    "body_command_targets",
     "camera_to_base_transform",
     "gripper_hand_command",
     "hand_command",
@@ -204,12 +206,39 @@ class TimedValue:
 
 @dataclass(frozen=True, slots=True)
 class HcTjCameraObservation:
-    """Validated RGB-D observation, intrinsics, and world-to-camera pose."""
+    """Validated RGB-D observation, intrinsics, and reference-to-camera pose.
+
+    ``ref_to_cam_mat`` maps homogeneous column vectors from the robot
+    reference frame (``zhi_Link`` on X1, ``base_link`` on X1L) into the
+    camera optical frame. It feeds the historical ``T_world2cam`` model field.
+    """
 
     color: np.ndarray
     depth: np.ndarray
     intrinsic_mat: np.ndarray
-    world_to_cam_mat: np.ndarray
+    ref_to_cam_mat: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class HcTjModelContract:
+    """Input layout consumed by the deployed HoloBrain processor.
+
+    The inference server derives this once from the loaded processor so a
+    request built for another robot or model variant fails as a protocol
+    error instead of inside the model. ``None`` fields are not enforced.
+
+    Attributes:
+        cam_names (tuple[str, ...] | None): Camera columns the processor
+            reads, e.g. ``("head",)`` on X1 or ``("head", "left_wrist",
+            "right_wrist")`` on X1L.
+        joint_dim (int | None): Model joint count (16 or 20).
+        fk_joint_dim (int): Length of the required ``fk_joint_state``; ``0``
+            means the model does not consume one.
+    """
+
+    cam_names: tuple[str, ...] | None = None
+    joint_dim: int | None = None
+    fk_joint_dim: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,10 +249,8 @@ class HcTjInferenceRequest:
     canonical 16-axis :data:`HC_TJ_JOINT_NAMES` layout or the 20-axis
     :data:`X1L_JOINT_NAMES` layout). ``fk_joint_state`` optionally supplies
     unpredicted waist joint angles (e.g. X1L's 4 waist joints) when the model
-    only predicts 16 axes. Depth is measured in meters and each camera's
-    ``world_to_cam_mat`` maps homogeneous column vectors from the robot
-    reference frame (``zhi_Link`` on X1, ``base_link`` on X1L) into that
-    camera's optical frame.
+    only predicts 16 axes. Depth is measured in meters. ``cameras`` keeps the
+    head camera first.
     """
 
     cameras: dict[str, HcTjCameraObservation]
@@ -284,8 +311,8 @@ def _validate_camera_observation(
     color_raw: Any,
     depth_raw: Any,
     intrinsic_raw: Any,
-    world_to_cam_raw: Any,
-    world_to_cam_name: str,
+    ref_to_cam_raw: Any,
+    ref_to_cam_name: str,
 ) -> HcTjCameraObservation:
     color = _array(
         color_raw,
@@ -306,13 +333,44 @@ def _validate_camera_observation(
         raise ProtocolError(
             f"{prefix}_intrinsic focal lengths must be positive"
         )
-    world_to_cam = _homogeneous_matrix(world_to_cam_raw, world_to_cam_name)
     return HcTjCameraObservation(
         color=color,
         depth=depth,
         intrinsic_mat=intrinsic,
-        world_to_cam_mat=world_to_cam,
+        ref_to_cam_mat=_homogeneous_matrix(ref_to_cam_raw, ref_to_cam_name),
     )
+
+
+def _check_model_contract(
+    contract: HcTjModelContract,
+    cameras: dict[str, HcTjCameraObservation],
+    joint_names: tuple[str, ...],
+    fk_state: np.ndarray | None,
+) -> None:
+    if contract.cam_names is not None and set(cameras) != set(
+        contract.cam_names
+    ):
+        raise ProtocolError(
+            f"request cameras {sorted(cameras)} do not match the deployed "
+            f"model cameras {sorted(contract.cam_names)}"
+        )
+    if contract.joint_dim is not None and len(joint_names) != (
+        contract.joint_dim
+    ):
+        raise ProtocolError(
+            f"request has {len(joint_names)} joints but the deployed model "
+            f"uses {contract.joint_dim}"
+        )
+    if contract.fk_joint_dim == 0:
+        if fk_state is not None:
+            raise ProtocolError(
+                "the deployed model does not consume fk_joint_state"
+            )
+    elif fk_state is None or fk_state.shape != (contract.fk_joint_dim,):
+        raise ProtocolError(
+            f"the deployed model requires fk_joint_state with shape "
+            f"({contract.fk_joint_dim},)"
+        )
 
 
 _VALID_PROTOCOL_JOINT_LAYOUTS = (HC_TJ_JOINT_NAMES, X1L_JOINT_NAMES)
@@ -323,7 +381,7 @@ def validate_inference_request(
     head_color: Any,
     head_depth: Any,
     head_intrinsic_mat: Any,
-    zhi_to_eye_mat: Any,
+    head_ref_to_cam_mat: Any,
     current_state: Any,
     joint_names: Sequence[str],
     instruction: Any,
@@ -331,29 +389,58 @@ def validate_inference_request(
     fk_joint_state: Any = None,
     remaining_actions: Any = None,
     delay_horizon: Any = None,
+    contract: HcTjModelContract | None = None,
 ) -> HcTjInferenceRequest:
-    """Validate and normalize one model-native asynchronous request."""
-    head_obs = _validate_camera_observation(
-        "head",
-        color_raw=head_color,
-        depth_raw=head_depth,
-        intrinsic_raw=head_intrinsic_mat,
-        world_to_cam_raw=zhi_to_eye_mat,
-        world_to_cam_name="zhi_to_eye",
-    )
-    cameras = {"head": head_obs}
-    if extra_cameras:
-        for cam_name, (c_raw, d_raw, k_raw, w2c_raw) in extra_cameras.items():
-            if not cam_name or cam_name == "head":
-                raise ProtocolError(f"invalid extra camera name: {cam_name!r}")
-            cameras[cam_name] = _validate_camera_observation(
-                cam_name,
-                color_raw=c_raw,
-                depth_raw=d_raw,
-                intrinsic_raw=k_raw,
-                world_to_cam_raw=w2c_raw,
-                world_to_cam_name=f"{cam_name}_extrinsic",
-            )
+    """Validate and normalize one model-native asynchronous request.
+
+    Args:
+        head_color (Any): ``uint8`` HxWx3 head RGB image.
+        head_depth (Any): HxW head depth in meters.
+        head_intrinsic_mat (Any): 4x4 head intrinsic matrix.
+        head_ref_to_cam_mat (Any): 4x4 robot-reference -> head camera pose.
+            Carried by the historical ``zhi_to_eye`` wire field even on X1L,
+            where the reference frame is ``base_link``.
+        current_state (Any): ``float32`` state in ``joint_names`` order.
+        joint_names (Sequence[str]): 16-axis or 20-axis joint layout.
+        instruction (Any): Non-empty task text.
+        extra_cameras (dict | None): Wrist cameras as
+            ``name -> (color, depth, intrinsic, ref_to_cam)``.
+        fk_joint_state (Any): Optional 1-D unpredicted waist positions.
+        remaining_actions (Any): Optional RTC prefix in ``joint_names``
+            order.
+        delay_horizon (Any): RTC delay; requires ``remaining_actions``.
+        contract (HcTjModelContract | None): Deployed processor layout to
+            enforce. ``None`` skips model-specific checks.
+
+    Returns:
+        HcTjInferenceRequest: Normalized request.
+
+    Raises:
+        ProtocolError: If any field violates the wire or model contract.
+    """
+    cameras = {
+        "head": _validate_camera_observation(
+            "head",
+            color_raw=head_color,
+            depth_raw=head_depth,
+            intrinsic_raw=head_intrinsic_mat,
+            ref_to_cam_raw=head_ref_to_cam_mat,
+            ref_to_cam_name="zhi_to_eye",
+        )
+    }
+    for cam_name, (c_raw, d_raw, k_raw, r2c_raw) in (
+        extra_cameras or {}
+    ).items():
+        if not cam_name or cam_name == "head":
+            raise ProtocolError(f"invalid extra camera name: {cam_name!r}")
+        cameras[cam_name] = _validate_camera_observation(
+            cam_name,
+            color_raw=c_raw,
+            depth_raw=d_raw,
+            intrinsic_raw=k_raw,
+            ref_to_cam_raw=r2c_raw,
+            ref_to_cam_name=f"{cam_name}_extrinsic",
+        )
     normalized_joints = tuple(joint_names)
     if normalized_joints not in _VALID_PROTOCOL_JOINT_LAYOUTS:
         raise ProtocolError(
@@ -373,13 +460,11 @@ def validate_inference_request(
         fk_state = _array(
             fk_joint_state,
             name="fk_joint_state",
-            shape=(len(X1L_WAIST_JOINT_NAMES),),
+            shape=(None,),
             dtype=(np.dtype("float32"), np.dtype("float64")),
         ).astype(np.float32)
-    elif extra_cameras and normalized_joints == HC_TJ_JOINT_NAMES:
-        raise ProtocolError(
-            "fk_joint_state is required for multi-camera 16-DOF requests"
-        )
+    if contract is not None:
+        _check_model_contract(contract, cameras, normalized_joints, fk_state)
     if not isinstance(instruction, str) or not instruction.strip():
         raise ProtocolError("instruction must be a non-empty string")
 
@@ -662,6 +747,31 @@ def load_arm_joint_limits(
     return load_joint_limits(urdf_path, ARM_JOINT_NAMES)
 
 
+def body_command_targets(
+    actions: np.ndarray, *, include_waist: bool = False
+) -> np.ndarray:
+    """Slice model actions into limiter targets.
+
+    Args:
+        actions (np.ndarray): ``[..., 16]`` or ``[..., 20]`` model actions in
+            :data:`HC_TJ_JOINT_NAMES` / :data:`X1L_JOINT_NAMES` order.
+        include_waist (bool, optional): Append the predicted waist joints
+            (``actions[..., 16:]``) after the 14 arm joints. Default is
+            ``False``.
+
+    Returns:
+        np.ndarray: ``[..., 14]`` arm targets, or ``[..., 14 + W]`` arm and
+        waist targets.
+    """
+    arm = arm_actions(actions)
+    if not include_waist:
+        return arm
+    values = np.asarray(actions)
+    if values.shape[-1] <= len(HC_TJ_JOINT_NAMES):
+        raise ValueError("include_waist requires 20-axis actions")
+    return np.concatenate((arm, values[..., len(HC_TJ_JOINT_NAMES) :]), -1)
+
+
 def validate_action_chunk(
     actions: np.ndarray,
     feedback_arm: np.ndarray,
@@ -669,38 +779,59 @@ def validate_action_chunk(
     first_point_jump_rad: float = 0.10,
     action_dim: int = len(HC_TJ_JOINT_NAMES),
 ) -> None:
-    """Reject empty, non-finite, or discontinuous action chunks before use."""
+    """Reject empty, non-finite, or discontinuous action chunks before use.
+
+    ``feedback_arm`` has 14 arm positions, or 14 arm positions followed by
+    the predicted waist positions; the first action's matching targets must
+    stay within ``first_point_jump_rad`` of it.
+    """
     values = np.asarray(actions)
     feedback = np.asarray(feedback_arm)
     if values.ndim != 2 or values.shape[1] != action_dim or len(values) == 0:
         raise ValueError(
             f"action chunk must have shape [N,{action_dim}] with N > 0"
         )
-    if feedback.shape != (14,):
-        raise ValueError("feedback_arm must have shape [14]")
+    include_waist = feedback.shape != (len(ARM_JOINT_NAMES),)
+    expected = len(ARM_JOINT_NAMES) + (
+        action_dim - len(HC_TJ_JOINT_NAMES) if include_waist else 0
+    )
+    if feedback.shape != (expected,) or (
+        include_waist and action_dim <= len(HC_TJ_JOINT_NAMES)
+    ):
+        raise ValueError(
+            "feedback_arm must have shape [14] or [14 + predicted waist]"
+        )
     if not np.all(np.isfinite(values)) or not np.all(np.isfinite(feedback)):
         raise ValueError("action chunk and feedback must be finite")
-    target = arm_actions(values[0])
+    target = body_command_targets(values[0], include_waist=include_waist)
     deltas = np.abs(target - feedback)
     axis = int(np.argmax(deltas))
     jump = float(deltas[axis])
     if jump > first_point_jump_rad:
+        joint = (
+            ARM_JOINT_NAMES[axis]
+            if axis < len(ARM_JOINT_NAMES)
+            else f"waist[{axis - len(ARM_JOINT_NAMES)}]"
+        )
         raise ActionDiscontinuityError(
             f"first action jumps {jump:.6f} rad from feedback; "
             f"limit is {first_point_jump_rad:.6f} rad; "
-            f"joint={ARM_JOINT_NAMES[axis]} "
+            f"joint={joint} "
             f"target_rad={target[axis]:.6f} feedback_rad={feedback[axis]:.6f}"
         )
 
 
 @dataclass(slots=True)
 class ArmCommandLimiter:
-    """Limit successive arm commands, retaining state across trajectory chunks.
+    """Limit successive body commands, retaining state across chunks.
 
-    Call ``reset`` only when initializing or explicitly resynchronizing a
-    control session. Optional acceleration limiting retains command velocity;
-    hard position and displacement bounds take priority over acceleration.
-    An abruptly moved target can require braking past that target.
+    The joint count follows ``lower``/``upper``: 14 arm joints by default,
+    or 14 arm joints followed by the predicted waist joints for X1L 20-DoF
+    control. Call ``reset`` only when initializing or explicitly
+    resynchronizing a control session. Optional acceleration limiting retains
+    command velocity; hard position and displacement bounds take priority
+    over acceleration. An abruptly moved target can require braking past that
+    target.
     """
 
     lower: np.ndarray
@@ -711,15 +842,20 @@ class ArmCommandLimiter:
     velocity_clipped: int = 0
     max_clip_rad: float = 0.0
     max_acceleration_rad_s2: float | None = None
-    previous_command_velocity: np.ndarray = field(
-        default_factory=lambda: np.zeros(14), init=False
-    )
+    previous_command_velocity: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
         self.lower = np.asarray(self.lower, dtype=np.float64)
         self.upper = np.asarray(self.upper, dtype=np.float64)
-        if self.lower.shape != (14,) or self.upper.shape != (14,):
-            raise ValueError("arm limits must each have shape [14]")
+        if (
+            self.lower.ndim != 1
+            or self.lower.shape != self.upper.shape
+            or self.lower.shape[0] < len(ARM_JOINT_NAMES)
+        ):
+            raise ValueError(
+                "joint limits must be matching 1-D arrays covering at least "
+                "the 14 arm joints"
+            )
         if np.any(self.lower > self.upper):
             raise ValueError("arm lower limits must not exceed upper limits")
         if self.max_velocity_rad_s <= 0:
@@ -731,14 +867,22 @@ class ArmCommandLimiter:
             raise ValueError(
                 "max_acceleration_rad_s2 must be finite and positive"
             )
+        self.previous_command_velocity = np.zeros(self.dim)
+
+    @property
+    def dim(self) -> int:
+        """Return the number of limited joints."""
+        return int(self.lower.shape[0])
 
     def reset(self, feedback_arm: np.ndarray) -> None:
-        """Start rate limiting from the latest measured arm position."""
+        """Start rate limiting from the latest measured joint positions."""
         feedback = np.asarray(feedback_arm, dtype=np.float64)
-        if feedback.shape != (14,) or not np.all(np.isfinite(feedback)):
-            raise ValueError("feedback_arm must be finite with shape [14]")
+        if feedback.shape != (self.dim,) or not np.all(np.isfinite(feedback)):
+            raise ValueError(
+                f"feedback_arm must be finite with shape [{self.dim}]"
+            )
         self.previous_command = np.clip(feedback, self.lower, self.upper)
-        self.previous_command_velocity = np.zeros(14)
+        self.previous_command_velocity = np.zeros(self.dim)
 
     def step(
         self,
@@ -757,8 +901,10 @@ class ArmCommandLimiter:
         if self.previous_command is None:
             raise RuntimeError("reset() must be called before step()")
         target = np.asarray(target_arm, dtype=np.float64)
-        if target.shape != (14,) or not np.all(np.isfinite(target)):
-            raise ValueError("target_arm must be finite with shape [14]")
+        if target.shape != (self.dim,) or not np.all(np.isfinite(target)):
+            raise ValueError(
+                f"target_arm must be finite with shape [{self.dim}]"
+            )
         if not math.isfinite(period_seconds) or period_seconds <= 0:
             raise ValueError("period_seconds must be finite and positive")
         if max_step_seconds is not None and (
@@ -910,10 +1056,10 @@ def parse_camera_info_msg(message: Any) -> np.ndarray:
 
 def _parse_transform_stamped_matrix(
     message: Any,
-) -> tuple[str, str, np.ndarray]:
+) -> tuple[str, np.ndarray]:
+    """Return ``(header.frame_id, child_to_parent_mat)`` of a transform."""
     try:
         frame_id = str(message.header.frame_id).strip()
-        child_frame_id = str(getattr(message, "child_frame_id", "")).strip()
         tr = message.transform.translation
         rot = message.transform.rotation
         translation = np.asarray([tr.x, tr.y, tr.z], dtype=np.float64)
@@ -929,45 +1075,34 @@ def _parse_transform_stamped_matrix(
         raise ValueError(
             f"invalid TransformStamped extrinsics: {error}"
         ) from error
+    return frame_id, _pose_matrix(translation, quat_xyzw / norm)
 
-    x, y, z, w = quat_xyzw / norm
-    rotation = np.asarray(
-        [
-            [
-                1 - 2 * (y * y + z * z),
-                2 * (x * y - z * w),
-                2 * (x * z + y * w),
-            ],
-            [
-                2 * (x * y + z * w),
-                1 - 2 * (x * x + z * z),
-                2 * (y * z - x * w),
-            ],
-            [
-                2 * (x * z - y * w),
-                2 * (y * z + x * w),
-                1 - 2 * (x * x + y * y),
-            ],
-        ],
-        dtype=np.float64,
-    )
-    cam_to_parent = np.eye(4, dtype=np.float64)
-    cam_to_parent[:3, :3] = rotation
-    cam_to_parent[:3, 3] = translation
-    return frame_id, child_frame_id, cam_to_parent
+
+def _pose_matrix(translation: np.ndarray, quat_xyzw: np.ndarray) -> np.ndarray:
+    """Build a 4x4 child-to-parent matrix from a unit xyzw quaternion."""
+    x, y, z, w = quat_xyzw
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ]
+    mat[:3, 3] = translation
+    return mat
 
 
 def x1_camera_to_zhi_transform(
     message: Any,
-    *,
     waist_positions: tuple[float, ...] | None = None,
 ) -> np.ndarray:
     """Resolve an X1 ``TransformStamped`` pose into camera-to-``zhi_Link``.
 
     Returned 4x4 matrix maps camera coordinates into ``zhi_Link`` (matching
-    ``BatchFrameTransform(parent_frame_id='zhi_Link', ...)`).
+    ``BatchFrameTransform(parent_frame_id='zhi_Link', ...)``). A
+    ``base_link`` pose needs the measured ``(leg_1, leg_2, zhi)`` positions.
+    The signature matches ``CameraProfile.stamped_pose``.
     """
-    frame_id, _, cam_to_parent = _parse_transform_stamped_matrix(message)
+    frame_id, cam_to_parent = _parse_transform_stamped_matrix(message)
     if frame_id == "zhi_Link":
         return cam_to_parent
     if frame_id == "base_link":
@@ -984,13 +1119,18 @@ def x1_camera_to_zhi_transform(
     )
 
 
-def camera_to_base_transform(message: Any) -> np.ndarray:
+def camera_to_base_transform(
+    message: Any, waist_positions: tuple[float, ...] | None = None
+) -> np.ndarray:
     """Parse a ``TransformStamped`` camera extrinsics pose in ``base_link``.
 
     Returned 4x4 matrix maps camera optical coordinates into ``base_link``
     (matching ``BatchFrameTransform(parent_frame_id='base_link', ...)``).
+    ``waist_positions`` is ignored; it exists so the function matches
+    ``CameraProfile.stamped_pose``.
     """
-    frame_id, _, cam_to_parent = _parse_transform_stamped_matrix(message)
+    del waist_positions
+    frame_id, cam_to_parent = _parse_transform_stamped_matrix(message)
     if frame_id != "base_link":
         raise ValueError(
             f"unsupported extrinsics frame_id {frame_id!r}; "
@@ -1077,27 +1217,4 @@ def parse_robot_camera_extrinsics(
         raise ValueError(
             f"invalid hc_robot_camera_extrinsics/v1 payload: {error}"
         ) from error
-    x, y, z, w = quat_xyzw / norm
-    rotation = np.asarray(
-        [
-            [
-                1 - 2 * (y * y + z * z),
-                2 * (x * y - z * w),
-                2 * (x * z + y * w),
-            ],
-            [
-                2 * (x * y + z * w),
-                1 - 2 * (x * x + z * z),
-                2 * (y * z - x * w),
-            ],
-            [
-                2 * (x * z - y * w),
-                2 * (y * z + x * w),
-                1 - 2 * (x * x + y * y),
-            ],
-        ]
-    )
-    cam_to_ref_mat = np.eye(4, dtype=np.float64)
-    cam_to_ref_mat[:3, :3] = rotation
-    cam_to_ref_mat[:3, 3] = translation
-    return np.linalg.inv(cam_to_ref_mat)
+    return np.linalg.inv(_pose_matrix(translation, quat_xyzw / norm))

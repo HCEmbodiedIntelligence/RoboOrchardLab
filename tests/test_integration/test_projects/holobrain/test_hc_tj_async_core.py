@@ -38,10 +38,13 @@ from projects.holobrain.scripts.hc_tj_async_core import (
     LEFT_HAND_OPEN,
     RIGHT_HAND_CLOSED,
     RIGHT_HAND_OPEN,
+    ActionDiscontinuityError,
     ArmCommandLimiter,
+    HcTjModelContract,
     ProtocolError,
     TimedValue,
     arm_actions,
+    body_command_targets,
     hand_command,
     interpolate_actions,
     load_arm_joint_limits,
@@ -62,7 +65,7 @@ def _request_kwargs() -> dict:
         "head_color": np.zeros((4, 6, 3), dtype=np.uint8),
         "head_depth": np.ones((4, 6), dtype=np.float32),
         "head_intrinsic_mat": np.eye(4, dtype=np.float64),
-        "zhi_to_eye_mat": np.eye(4, dtype=np.float64),
+        "head_ref_to_cam_mat": np.eye(4, dtype=np.float64),
         "current_state": np.zeros(16, dtype=np.float32),
         "joint_names": HC_TJ_JOINT_NAMES,
         "instruction": "pick the block",
@@ -82,8 +85,16 @@ class TestProtocol:
         assert value.remaining_actions.shape == (5, 16)
         assert value.delay_horizon == 2
 
-    def test_requires_fk_joint_state_for_multi_camera_16dof_request(self):
+    def test_enforces_deployed_model_contract(self):
+        x1l_contract = HcTjModelContract(
+            cam_names=("head", "left_wrist"), joint_dim=16, fk_joint_dim=4
+        )
         kwargs = _request_kwargs()
+        kwargs["contract"] = x1l_contract
+        # Head-only request to a multi-camera model.
+        with pytest.raises(ProtocolError, match="cameras"):
+            validate_inference_request(**kwargs)
+
         kwargs["extra_cameras"] = {
             "left_wrist": (
                 np.zeros((4, 6, 3), dtype=np.uint8),
@@ -94,11 +105,32 @@ class TestProtocol:
         }
         with pytest.raises(ProtocolError, match="fk_joint_state"):
             validate_inference_request(**kwargs)
+        kwargs["fk_joint_state"] = np.zeros(3, dtype=np.float32)
+        with pytest.raises(ProtocolError, match=r"shape \(4,\)"):
+            validate_inference_request(**kwargs)
 
         kwargs["fk_joint_state"] = np.zeros(4, dtype=np.float32)
         value = validate_inference_request(**kwargs)
         assert set(value.cameras) == {"head", "left_wrist"}
         assert value.fk_joint_state.shape == (4,)
+
+        kwargs["contract"] = HcTjModelContract(
+            cam_names=("head", "left_wrist"), joint_dim=20
+        )
+        with pytest.raises(ProtocolError, match="20"):
+            validate_inference_request(**kwargs)
+
+    def test_x1_contract_rejects_fk_joint_state(self):
+        kwargs = _request_kwargs()
+        kwargs["fk_joint_state"] = np.zeros(4, dtype=np.float32)
+        kwargs["contract"] = HcTjModelContract(
+            cam_names=("head",), joint_dim=16
+        )
+        with pytest.raises(ProtocolError, match="does not consume"):
+            validate_inference_request(**kwargs)
+        # Without a contract, X1 requests stay unchanged.
+        del kwargs["fk_joint_state"], kwargs["contract"]
+        assert validate_inference_request(**kwargs).fk_joint_state is None
 
     @pytest.mark.parametrize(
         ("field", "value"),
@@ -224,6 +256,33 @@ class TestTrajectoryAndSafety:
         actions[0, 0] = np.nan
         with pytest.raises(ValueError, match="finite"):
             validate_action_chunk(actions, np.zeros(14))
+
+    def test_predicted_waist_shares_jump_check_and_limiter(self):
+        actions = np.zeros((3, 20), dtype=np.float32)
+        actions[0, 19] = 0.2
+        # Arm-only feedback ignores the predicted waist.
+        validate_action_chunk(actions, np.zeros(14), action_dim=20)
+        with pytest.raises(ActionDiscontinuityError, match=r"waist\[3\]"):
+            validate_action_chunk(actions, np.zeros(18), action_dim=20)
+        with pytest.raises(ValueError, match="feedback_arm"):
+            validate_action_chunk(actions[:, :16], np.zeros(18))
+
+        limiter = ArmCommandLimiter(
+            np.r_[np.full(14, -4.0), np.full(4, -0.5)],
+            np.r_[np.full(14, 4.0), np.full(4, 0.5)],
+            max_velocity_rad_s=1.0,
+        )
+        limiter.reset(np.zeros(18))
+        target = body_command_targets(
+            np.r_[np.zeros(16), [2.0, -2.0, 0.0, 0.0]], include_waist=True
+        )
+        command = limiter.step(target, 0.01)
+        np.testing.assert_allclose(command[14:], [0.01, -0.01, 0.0, 0.0])
+        for _ in range(200):
+            command = limiter.step(target, 0.01)
+        np.testing.assert_allclose(command[14:], [0.5, -0.5, 0.0, 0.0])
+        with pytest.raises(ValueError, match=r"\[18\]"):
+            limiter.reset(np.zeros(14))
 
     @pytest.mark.parametrize(
         ("side", "opened", "closed"),

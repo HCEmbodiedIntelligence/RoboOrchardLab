@@ -56,8 +56,9 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ActionDiscontinuityError,
     ArmCommandLimiter,
     TimedValue,
-    arm_actions,
+    body_command_targets,
     load_arm_joint_limits,
+    load_joint_limits,
     nearest_timed_value,
     parse_camera_calibration,
     parse_camera_info_msg,
@@ -99,6 +100,10 @@ class HcTjAsyncClientConfig:
     ownership_topic overrides the profile's DAgger control-ownership topic
     when explicitly provided.
     Hands use command-derived estimates, including with DAgger.
+    predict_waist selects a 20-DoF model that also predicts the profile's
+    waist FK joints (X1L); those targets pass through the same command
+    limiter and first-point jump check as the arms. Otherwise the measured
+    waist is sent as fk_joint_state (X1L 16-DoF) and held on command.
     """
 
     server_url: str
@@ -121,6 +126,26 @@ class HcTjAsyncClientConfig:
     latency_ewma_alpha: float = 0.1
     robot_profile: RobotProfile = X1_REAL
     ownership_topic: str = ""
+    predict_waist: bool = False
+
+    @property
+    def model_joint_names(self) -> tuple[str, ...]:
+        """Joint names sent in requests and expected in responses."""
+        return self.robot_profile.model_joint_names(self.predict_waist)
+
+    @property
+    def fk_joint_names(self) -> tuple[str, ...]:
+        """Measured waist joints sent as ``fk_joint_state``."""
+        return self.robot_profile.fk_joint_names(self.predict_waist)
+
+    @property
+    def limited_joint_count(self) -> int:
+        """Arm joints plus predicted waist joints owned by the limiter."""
+        return len(ARM_JOINT_NAMES) + (
+            len(self.robot_profile.waist_fk_joints)
+            if self.predict_waist
+            else 0
+        )
 
     def __post_init__(self) -> None:
         if not self.ownership_topic:
@@ -167,6 +192,14 @@ class HcTjAsyncClientConfig:
         profile = self.robot_profile
         if not profile.cameras:
             raise ValueError("robot_profile must have an RGB-D camera")
+        # Raises for profiles without base_link waist FK joints (X1).
+        self.robot_profile.model_joint_names(self.predict_waist)
+        if profile.waist_fk_joints and profile.control_joints[14:] != (
+            profile.waist_fk_joints
+        ):
+            raise ValueError(
+                "robot_profile control_joints must end with waist_joints"
+            )
         if (
             profile.control_joints[:14] != ARM_JOINT_NAMES
             or len(set(profile.control_joints)) != len(profile.control_joints)
@@ -405,14 +438,6 @@ class ObservationBuffer:
                 raise ValueError(
                     "color, calibration, or extrinsics are unavailable"
                 )
-            if (
-                self._robot_to_cam_by_cam[head_name] is None
-                and self._latest_tf_by_cam[head_name] is None
-                and not self._extrinsics_tf_by_cam[head_name]
-            ):
-                raise ValueError(
-                    "color, calibration, or extrinsics are unavailable"
-                )
             color = head_colors[-1]
             depth = nearest_timed_value(
                 self._depths_by_cam[head_name],
@@ -533,7 +558,7 @@ def _build_request(
         raise RuntimeError(
             "opencv-python is required to decode HC-TJ camera messages"
         ) from error
-    color, depth, joints, intrinsic, zhi_to_eye = snapshot
+    color, depth, joints, intrinsic, ref_to_head_mat = snapshot
     color_image, depth_m = _decode_compressed_rgbd(
         cv2, "head", color, depth, config.depth_units_per_meter
     )
@@ -549,17 +574,19 @@ def _build_request(
         arm_state[7:],
         np.asarray([left_hand_observation], dtype=np.float32),
     ]
-    if profile.predict_waist:
+    if config.predict_waist:
         current_parts.append(waist_state)
     current_state = np.concatenate(current_parts)
     arrays: dict[str, np.ndarray] = {
         "head_color": color_image,
         "head_depth": depth_m,
         "head_intrinsic": intrinsic,
-        "zhi_to_eye": zhi_to_eye,
+        # Historical wire name; carries reference -> head camera (base_link
+        # on X1L).
+        "zhi_to_eye": ref_to_head_mat,
         "current_state": current_state,
     }
-    if profile.unpredicted_fk_joints:
+    if config.fk_joint_names:
         arrays["fk_joint_state"] = waist_state
     if extra_cameras:
         for cam_name, (
@@ -591,7 +618,7 @@ def _build_request(
             "application/octet-stream",
         )
     form = {
-        "joint_names": json.dumps(profile.model_joint_names),
+        "joint_names": json.dumps(config.model_joint_names),
         "instruction": config.instruction,
     }
     if extra_cameras:
@@ -645,7 +672,7 @@ def _post_inference(
             )
     actions = validate_inference_response(
         payload,
-        expected_joint_names=config.robot_profile.model_joint_names,
+        expected_joint_names=config.model_joint_names,
     )
     if response_callback is not None:
         response_callback(payload)
@@ -686,6 +713,12 @@ class _HcTjAsyncNode:
         profile = config.robot_profile
         self.observations = ObservationBuffer(robot_profile=profile)
         lower, upper = load_arm_joint_limits(config.urdf_path)
+        if config.predict_waist:
+            waist_lower, waist_upper = load_joint_limits(
+                config.urdf_path, profile.waist_fk_joints
+            )
+            lower = np.concatenate((lower, waist_lower))
+            upper = np.concatenate((upper, waist_upper))
         arm_velocity = config.max_arm_velocity_rad_s
         if (
             config.enable_dagger
@@ -708,11 +741,11 @@ class _HcTjAsyncNode:
             else None
         )
         if self._default_joint_positions is not None and (
-            np.any(self._default_joint_positions[:14] < lower)
-            or np.any(self._default_joint_positions[:14] > upper)
+            np.any(self._default_joint_positions[: len(lower)] < lower)
+            or np.any(self._default_joint_positions[: len(lower)] > upper)
         ):
             raise ValueError(
-                "default arm posture is outside the URDF joint limits"
+                "default body posture is outside the URDF joint limits"
             )
         self._lock = threading.RLock()
         # One inference plus at most one server-suppressed observation while
@@ -1272,7 +1305,8 @@ class _HcTjAsyncNode:
                             response_index = len(actions) - steps
                     feedback_sample = self.observations.latest_joints()
                     self._check_feedback_freshness(feedback_sample)
-                    feedback = feedback_sample.value[:14]
+                    feedback = feedback_sample.value[: self.limiter.dim]
+                    include_waist = self.config.predict_waist
                     try:
                         validate_action_chunk(
                             entry_chunk,
@@ -1280,13 +1314,16 @@ class _HcTjAsyncNode:
                             first_point_jump_rad=(
                                 self.config.first_point_jump_rad
                             ),
-                            action_dim=len(
-                                self.config.robot_profile.model_joint_names
-                            ),
+                            action_dim=len(self.config.model_joint_names),
                         )
                     except ActionDiscontinuityError as error:
                         raw_jump = np.max(
-                            np.abs(arm_actions(actions[0]) - feedback)
+                            np.abs(
+                                body_command_targets(
+                                    actions[0], include_waist=include_waist
+                                )
+                                - feedback
+                            )
                         )
                         raise ActionDiscontinuityError(
                             f"{error}; response_index={response_index} "
@@ -1505,16 +1542,17 @@ class _HcTjAsyncNode:
                     if period <= 0:
                         return
                 with self._lock:
+                    limited = self.limiter.dim
                     if not self._reset_complete:
                         if self.limiter.previous_command is None:
-                            self.limiter.reset(feedback_sample.value[:14])
-                        arm = self.limiter.step(
-                            self._default_joint_positions[:14],
+                            self.limiter.reset(feedback_sample.value[:limited])
+                        body = self.limiter.step(
+                            self._default_joint_positions[:limited],
                             period,
                             max_step_seconds=max_step_s,
                         )
                         action = None
-                        waist_tail = self._default_joint_positions[14:]
+                        waist_tail = self._default_joint_positions[limited:]
                         reset_complete = bool(
                             np.all(
                                 np.abs(
@@ -1538,22 +1576,22 @@ class _HcTjAsyncNode:
                         action = sample_actions(
                             self._native_actions, np.asarray([elapsed])
                         )[0]
-                        arm = self.limiter.step(
-                            arm_actions(action),
+                        body = self.limiter.step(
+                            body_command_targets(
+                                action,
+                                include_waist=self.config.predict_waist,
+                            ),
                             period,
                             max_step_seconds=max_step_s,
                         )
-                        if (
-                            self.config.robot_profile.predict_waist
-                            and len(action) > 16
-                        ):
-                            waist_tail = np.asarray(
-                                action[16:], dtype=np.float64
-                            )
-                        else:
-                            # Unpredicted waist joints hold measured feedback.
-                            waist_tail = feedback_sample.value[14:]
+                        # Unpredicted waist joints hold measured feedback.
+                        waist_tail = feedback_sample.value[limited:]
                         reset_complete = False
+                # Predicted waist targets are limited together with the arms.
+                arm = body[: len(ARM_JOINT_NAMES)]
+                body_tail = np.concatenate(
+                    (body[len(ARM_JOINT_NAMES) :], waist_tail)
+                )
                 if not self._window_allowed(self._control_window):
                     self._sync_control()
                     return
@@ -1585,7 +1623,7 @@ class _HcTjAsyncNode:
                 joint_message.name = list(profile.control_joints)
                 joint_message.position = [
                     *arm.tolist(),
-                    *waist_tail.tolist(),
+                    *body_tail.tolist(),
                 ]
                 self._joint_publisher.publish(joint_message)
                 published = time.monotonic()
@@ -1756,6 +1794,11 @@ def _parse_args() -> HcTjAsyncClientConfig:
     parser.add_argument("--instruction", required=True)
     parser.add_argument(
         "--robot-type", choices=LIVE_ROBOT_PROFILES, default=X1_REAL.name
+    )
+    parser.add_argument(
+        "--predict-waist",
+        action="store_true",
+        help="Serve a 20-DoF model that also predicts the waist (X1L)",
     )
     parser.add_argument("--urdf-path", type=Path)
     parser.add_argument("--depth-units-per-meter", type=float, required=True)

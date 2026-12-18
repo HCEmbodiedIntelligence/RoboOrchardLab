@@ -107,13 +107,13 @@ PY
 
 在 `projects/holobrain/configs/config_<robot>_ro_dataset.py`（参考 `config_hc_tj_ro_dataset.py`）中完成三件事：
 
-1. **从本机 URDF 派生归一化与基座变换**：
+1. **从本机 URDF 派生归一化与基座变换**（hc_tj 在 `resolve_kinematics` 中按需读取 URDF，数据集条目本身不读文件，避免注册阶段依赖未使用机器人的资产）：
    - `joint_scale_shift`：手臂关节从 URDF `<limit lower upper>` 计算 `scale = (upper - lower) / 2`、`shift = (upper + lower) / 2`，二值夹爪槽位固定为 `[0.5, 0.5]`。训练归一化与部署反归一化严格共用同一组参数。
    - `MultiArmKinematics`：核对 `pytorch_kinematics.build_chain_from_urdf` 解析出的关节参数下标 `arm_joint_id`、连杆名 `arm_link_keys` 与末端 `finger_keys`，以及基座到共同参考系的 `T_base2world`。
 2. **按模式构建 `build_transforms(config, mode, data_config)`**：
    - `training`：`AddItems`（含 `joint_mask`、`state_loss_weights`、`fk_loss_weight`）→ `SimpleStateSampling` → 随机裁剪/外参噪声/关节噪声增强 → `Resize` → `MoveEgoToCam` & `GetProjectionMat` → `MultiArmKinematics` → `ItemSelection`。
    - `validation`：去除随机增强与损失权重，保留确定性几何变换与标签。
-   - `deploy`：加入 `CalibrationToExtrinsic`、保留 `remaining_actions` / `delay_horizon` 并 `UnsqueezeBatch`。
+   - `deploy`：与 `validation` 共用确定性几何变换，保留 `remaining_actions` / `delay_horizon` 并 `UnsqueezeBatch`。只有当部署输入确实携带 `calibration`（例如手眼标定需在线换算外参）时才加入 `CalibrationToExtrinsic`；hc_tj 直接上传参考系到相机的外参，不需要它。
 3. **注册并导入**：
    - 用 `@train_dataset_register()`、`@validation_dataset_register()` 装饰 `build_datasets`，用 `@processor_register()` 装饰 `build_processors`；
    - 在 `projects/holobrain/configs/dataset_factory.py` 的 `apply_dataset_register()` 中添加 `import config_<robot>_ro_dataset  # noqa: F401`。

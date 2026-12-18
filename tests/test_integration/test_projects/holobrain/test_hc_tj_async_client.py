@@ -1880,7 +1880,7 @@ class TestX1LRealMultiCameraAndWaist:
                     control_window=data["control_window"],
                     control_server=data["control_server"],
                     actions=actions.tolist(),
-                    joint_names=list(profile.model_joint_names),
+                    joint_names=list(cfg.model_joint_names),
                     action_hz=30,
                     action_horizon=64,
                     inference_ms=1.0,
@@ -1931,17 +1931,21 @@ class TestX1LRealMultiCameraAndWaist:
         assert right_hand.position[-1] == 1.0
         assert left_hand.position[-1] == 0.0
 
-    def test_x1l_20dof_publishes_predicted_waist_targets(self, config, ros):
-        profile = client.LIVE_ROBOT_PROFILES["X1L_20DOF_REAL"]
+    def test_x1l_20dof_limits_predicted_waist_targets(self, config, ros):
+        profile = client.LIVE_ROBOT_PROFILES["X1L_REAL"]
         cfg = config(
             enable_control=True,
             enable_dagger=True,
             control_token="x" * 16,
             robot_profile=profile,
             urdf_path=profile.urdf,
+            predict_waist=True,
         )
+        assert len(cfg.model_joint_names) == 20
+        assert cfg.fk_joint_names == ()
         node = ros.create(cfg)
         send_state(node, ros)
+        assert node.limiter.dim == 18
 
         measured_joints = np.zeros(18, dtype=np.float64)
         joint_msg = ros.Message()
@@ -1949,16 +1953,23 @@ class TestX1LRealMultiCameraAndWaist:
         joint_msg.name = list(profile.control_joints)
         joint_msg.position = measured_joints.tolist()
         node._on_joints(joint_msg)
-        node.limiter.reset(measured_joints[:14])
+        node.limiter.reset(measured_joints)
 
+        waist_target = np.asarray([0.11, -0.22, 0.33, -0.15])
         actions = np.zeros((64, 20), dtype=np.float64)
-        actions[:, 16:] = [0.11, -0.22, 0.33, -0.15]
+        actions[:, 16:] = waist_target
         node._native_actions = actions
         node._native_started = time.monotonic()
         node._control_tick()
 
         cmd = node.publishers["/hc_teleop/joint_cmd"].messages[-1]
         assert cmd.name == list(profile.control_joints)
-        np.testing.assert_allclose(
-            cmd.position[14:], [0.11, -0.22, 0.33, -0.15]
-        )
+        waist_cmd = np.asarray(cmd.position[14:])
+        # Waist targets pass through the rate limiter like the arms.
+        step = cfg.max_arm_velocity_rad_s / cfg.control_hz
+        assert np.all(np.abs(waist_cmd) <= step + 1e-9)
+        assert np.all(np.sign(waist_cmd) == np.sign(waist_target))
+
+    def test_x1_profile_cannot_predict_waist(self, config):
+        with pytest.raises(ValueError, match="cannot predict the waist"):
+            config(predict_waist=True)

@@ -28,6 +28,8 @@ from config_hc_tj_ro_dataset import (  # noqa: E402
     _select_episodes,
     build_transforms,
     dataset_config,
+    hc_tj_dataset_registry,
+    resolve_kinematics,
 )
 from config_hc_tj_task_progress_dataset import (  # noqa: E402
     build_transforms as build_task_progress_transforms,
@@ -79,7 +81,8 @@ def test_select_episodes_rejects_non_integer_indices(episode_indices):
 
 
 def test_hc_tj_transforms_use_per_arm_gripper_layout():
-    data_config = resolved = dataset_config["hc_tj"]
+    data_config = dataset_config["hc_tj"]
+    resolved = resolve_kinematics(data_config)
     transforms = build_transforms(
         {"hist_steps": 1, "pred_steps": 2, "patch_size": 1},
         "training",
@@ -113,7 +116,8 @@ def test_hc_tj_config_uses_fixed_16_axis_dataset():
 
 
 def test_hc_tj_14dof_transforms_exclude_grippers():
-    data_config = resolved = dataset_config["hc_tj_14dof"]
+    data_config = dataset_config["hc_tj_14dof"]
+    resolved = {**data_config, **resolve_kinematics(data_config)}
     transforms = build_transforms(
         {"hist_steps": 1, "pred_steps": 2, "patch_size": 1},
         "training",
@@ -132,12 +136,13 @@ def test_hc_tj_14dof_transforms_exclude_grippers():
 def test_dataset_entry_loads_x1l_profile_parameters():
     import numpy as np
 
-    resolved = x1l_dataset_config["x1l"]
+    entry = x1l_dataset_config["x1l"]
+    resolved = {**entry, **resolve_kinematics(entry)}
     train_transforms = build_x1l_transforms(
-        {"hist_steps": 1, "pred_steps": 2}, "training", resolved
+        {"hist_steps": 1, "pred_steps": 2}, "training", entry
     )
     deploy_transforms = build_x1l_transforms(
-        {"hist_steps": 1, "pred_steps": 2}, "deploy", resolved
+        {"hist_steps": 1, "pred_steps": 2}, "deploy", entry
     )
     train_by_type = {item["type"].__name__: item for item in train_transforms}
     deploy_by_type = {
@@ -327,7 +332,8 @@ def test_x1l_16dof_and_20dof_base_link_kinematics_match_exact_urdf_fk():
         "kinematics": [out_16["kinematics"]],
         "embodiedment_mat": out_16["embodiedment_mat"][None],
         "joint_scale_shift": torch.tensor(
-            entry_16["joint_scale_shift"], dtype=torch.float32
+            resolve_kinematics(entry_16)["joint_scale_shift"],
+            dtype=torch.float32,
         )[None],
     }
     norm_16 = (
@@ -340,4 +346,122 @@ def test_x1l_16dof_and_20dof_base_link_kinematics_match_exact_urdf_fk():
         out_16["hist_robot_state"][None, ..., 1:],
         atol=1e-5,
         rtol=1e-5,
+    )
+
+
+def _type_names(transforms):
+    return [item["type"].__name__ for item in transforms]
+
+
+def test_dataset_entries_defer_urdf_access(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    import config_hc_tj_ro_dataset as ro_config
+
+    missing = replace(
+        ro_config.ROBOT_PROFILES["X1L"], urdf=tmp_path / "missing.urdf"
+    )
+    monkeypatch.setitem(ro_config.ROBOT_PROFILES, "X1L", missing)
+
+    # Registration must not need robot assets that are not used.
+    entry = ro_config._dataset("X1L", [])
+    assert entry["urdf"].endswith("missing.urdf")
+    with pytest.raises(FileNotFoundError):
+        resolve_kinematics(entry)
+
+
+def test_x1_deploy_transforms_skip_calibration_noop():
+    transforms = build_transforms(
+        {"hist_steps": 1, "pred_steps": 2}, "deploy", dataset_config["hc_tj"]
+    )
+    assert _type_names(transforms) == [
+        "AddItems",
+        "SimpleStateSampling",
+        "Resize",
+        "ToTensor",
+        "MoveEgoToCam",
+        "GetProjectionMat",
+        "ConvertDataType",
+        "MultiArmKinematics",
+        "ItemSelection",
+        "UnsqueezeBatch",
+    ]
+
+
+def test_x1l_20dof_transforms_predict_waist_with_body_kinematics():
+    import numpy as np
+
+    entry = x1l_dataset_config["x1l_20dof"]
+    transforms = build_x1l_transforms(
+        {"hist_steps": 1, "pred_steps": 2}, "training", entry
+    )
+    by_type = {item["type"].__name__: item for item in transforms}
+
+    assert "ApplyWaistToBaseEgo" not in by_type
+    assert "MultiArmKinematics" not in by_type
+    body = by_type["HcTjBodyKinematics"]
+    assert body["body_joint_id"] == [12, 13, 14, 15]
+    assert body["body_link_keys"] == [
+        "JGJ_Link",
+        "QGJ_Link",
+        "YGJ_Link",
+        "QG_Link",
+    ]
+    add_items = by_type["AddItems"]
+    assert add_items["joint_mask"] == ([True] * 7 + [False]) * 2 + [True] * 4
+    assert np.asarray(add_items["state_loss_weights"]).shape == (1, 20, 8)
+    assert len(add_items["joint_scale_shift"]) == 20
+    noise = by_type["JointStateNoise"]["noise_range"]
+    assert noise[16:] == [[-0.02, 0.02]] * 4
+
+
+def test_x1l_task_progress_keeps_waist_fk_and_progress_targets():
+    transforms = build_x1l_transforms(
+        {"hist_steps": 1, "pred_steps": 2},
+        "training",
+        x1l_dataset_config["x1l_task_progress"],
+    )
+    names = _type_names(transforms)
+    assert names[0] == "AddNormTaskProgress"
+    assert names.index("ApplyWaistToBaseEgo") == (
+        names.index("GetProjectionMat") + 1
+    )
+    keys = transforms[-1]["keys"]
+    assert keys[-3:] == [
+        "task_progress",
+        "task_progress_mask",
+        "task_progress_loss_weight",
+    ]
+
+
+def test_x1l_body_kinematics_attaches_arms_at_torso_waist_joint():
+    import torch
+
+    from robo_orchard_lab.utils.build import build
+
+    kinematics_cfg = next(
+        item
+        for item in build_x1l_transforms(
+            {"hist_steps": 1, "pred_steps": 2},
+            "validation",
+            x1l_dataset_config["x1l_20dof"],
+        )
+        if item["type"].__name__ == "HcTjBodyKinematics"
+    )
+    pos = build(kinematics_cfg).joint_relative_pos
+
+    # Order: Joint1..7_R, R_ban, Joint1..7_L, L_ban, JGJ, QGJ, YGJ, QG.
+    assert pos.shape == (20, 20)
+    torch.testing.assert_close(pos, pos.T)
+    assert pos[0, 19] == 1  # Joint1_R is mounted after QG_Joint.
+    assert pos[0, 16] == 4  # JGJ_Joint is the root-side waist joint.
+    assert pos[0, 8] == 2  # Joint1_R -> torso -> Joint1_L.
+    assert pos[16, 19] == 3
+    assert pos[7, 15] == 16  # R_ban -> L_ban through the torso.
+
+
+def test_registry_merges_every_hc_tj_config():
+    registry = hc_tj_dataset_registry()
+    assert {"hc_tj", "dev_test_task_progress", "x1l", "x1l_20dof"} <= set(
+        registry
     )

@@ -48,8 +48,6 @@ __all__ = [
     "HcTjRODataset",
 ]
 
-_DEFAULT_CAM_NAMES = ("head",)
-_DEFAULT_REFERENCE_FRAME = "zhi_Link"
 _HEAD_CAMERA_FRAME = "eye"
 _DEFAULT_JOINT_NAMES = (
     *[f"Joint{i}_R" for i in range(1, 8)],
@@ -87,17 +85,21 @@ class ApplyWaistToBaseEgo:
     Because every arm link ``L`` is mounted on ``torso_link``, URDF forward
     kinematics in ``base_link`` satisfies::
 
-        T_base<-L(q_waist, q_arm)
-            = T_base<-torso(q_waist)
-              @ inv(T_base<-torso(0))
-              @ T_base<-L(0, q_arm)
+        link_to_base(q_waist, q_arm)
+            = torso_to_base(q_waist)
+              @ inv(torso_to_base(0))
+              @ link_to_base(0, q_arm)
 
     Multiplying ``embodiedment_mat`` (``base_link -> head_camera``) on the
-    right by ``T_base<-torso(q_waist) @ inv(T_base<-torso(0))`` yields exact
+    right by ``torso_to_base(q_waist) @ inv(torso_to_base(0))`` yields exact
     ``base_link`` FK transformed into the head camera optical frame without
     mutating ``projection_mat`` (which continues mapping multi-camera 3D points
     via each camera's dynamic ``base_link`` extrinsics) or requiring waist
     predictions inside ``recompute()``.
+
+    The waist posture is read at the sample's anchor frame and held for all
+    history and prediction steps of the chunk, i.e. the waist is assumed to
+    stay still within one chunk.
 
     Args:
         urdf (str): Path to the robot URDF file.
@@ -122,10 +124,10 @@ class ApplyWaistToBaseEgo:
         self.chain.to(dtype=torch.float32)
         self._num_chain_joints = len(self.chain.get_joints())
         zero = torch.zeros((1, self._num_chain_joints), dtype=torch.float32)
-        torso_zero = self.chain.forward_kinematics(zero)[
+        torso_zero_to_base_mat = self.chain.forward_kinematics(zero)[
             self.torso_link
         ].get_matrix()[0]
-        self._torso_zero_inv = torch.linalg.inv(torso_zero)
+        self._base_to_torso_zero_mat = torch.linalg.inv(torso_zero_to_base_mat)
 
     def __call__(self, data: dict) -> dict:
         fk_joints = data.get("fk_joint_state")
@@ -146,15 +148,15 @@ class ApplyWaistToBaseEgo:
             )
         full_q = torch.zeros((1, self._num_chain_joints), dtype=torch.float32)
         full_q[0, self.waist_joint_id] = waist_q.cpu()
-        torso_mat = self.chain.forward_kinematics(full_q)[
+        torso_to_base_mat = self.chain.forward_kinematics(full_q)[
             self.torso_link
         ].get_matrix()[0]
         # Shift zero-waist arm FK in base_link to actual waist posture, then
         # map base_link -> head camera optical via embodiedment_mat.
-        delta_waist = torso_mat @ self._torso_zero_inv
-        emb = data["embodiedment_mat"]
-        data["embodiedment_mat"] = emb @ delta_waist.to(
-            device=emb.device, dtype=emb.dtype
+        waist_delta_mat = torso_to_base_mat @ self._base_to_torso_zero_mat
+        base_to_ego_mat = data["embodiedment_mat"]
+        data["embodiedment_mat"] = base_to_ego_mat @ waist_delta_mat.to(
+            device=base_to_ego_mat.device, dtype=base_to_ego_mat.dtype
         )
         return data
 
@@ -162,11 +164,12 @@ class ApplyWaistToBaseEgo:
 class HcTjBodyKinematics(MultiArmKinematics):
     """Multi-arm + waist URDF forward kinematics for 20-DOF body prediction.
 
-    Extends :class:`MultiArmKinematics` with an optional body/waist chain (e.g.
+    Extends :class:`MultiArmKinematics` with a body/waist chain (e.g.
     X1L's 4 waist joints ``JGJ_Joint, QGJ_Joint, YGJ_Joint, QG_Joint``) so a
     20-DOF vector ``[7 right arm, R_ban, 7 left arm, L_ban, 4 waist]``
-    evaluates full-body ``base_link`` forward kinematics and hub-connected
-    joint graph distances.
+    evaluates full-body ``base_link`` forward kinematics. The waist is the
+    hub of the joint graph: ``body_link_keys`` are ordered root -> torso, and
+    both arms attach after the last (torso-side) waist joint.
 
     Args:
         urdf (str): Path to the robot URDF file.
@@ -225,6 +228,14 @@ class HcTjBodyKinematics(MultiArmKinematics):
         return False
 
     def get_joint_relative_pos(self) -> None:
+        """Build graph distances with the waist as the arms' common hub.
+
+        Within a part the distance is the index difference. Across parts it
+        counts the steps to each part's attachment point: arm joints from
+        their base (``Joint1``), waist joints from the torso end
+        (``QG_Joint``). Arm <-> waist adds 1 hop; arm <-> arm adds 2 hops
+        through the torso.
+        """
         part_sizes = [
             len(self.arm_link_keys[i])
             + (
@@ -233,26 +244,24 @@ class HcTjBodyKinematics(MultiArmKinematics):
             )
             for i in range(len(self.arm_link_keys))
         ]
-        total_joints = sum(part_sizes)
-        num_parts = len(part_sizes)
-        hub_idx = num_parts - 1
-        base_dist = torch.full((num_parts, num_parts), 2.0)
-        for i in range(num_parts):
-            base_dist[i, i] = 0.0
-            base_dist[i, hub_idx] = base_dist[hub_idx, i] = 1.0
-        offsets = torch.cat(
-            [torch.tensor([0]), torch.cumsum(torch.tensor(part_sizes), dim=0)]
+        hub_idx = len(part_sizes) - 1
+        steps_to_attachment = [
+            torch.arange(size - 1, -1, -1)
+            if part == hub_idx
+            else torch.arange(size)
+            for part, size in enumerate(part_sizes)
+        ]
+        offsets = torch.cumsum(torch.tensor([0, *part_sizes]), dim=0)
+        matrix = torch.zeros(
+            (int(offsets[-1]), int(offsets[-1])), dtype=torch.float32
         )
-        matrix = torch.zeros((total_joints, total_joints), dtype=torch.float32)
-        for i in range(num_parts):
-            idx_i = torch.arange(part_sizes[i])
-            for j in range(num_parts):
-                idx_j = torch.arange(part_sizes[j])
-                val = (
-                    torch.abs(idx_i[:, None] - idx_j)
-                    if i == j
-                    else idx_i[:, None] + base_dist[i, j] + idx_j
-                )
+        for i, steps_i in enumerate(steps_to_attachment):
+            for j, steps_j in enumerate(steps_to_attachment):
+                if i == j:
+                    val = torch.abs(steps_i[:, None] - steps_j)
+                else:
+                    hops = 1.0 if hub_idx in (i, j) else 2.0
+                    val = steps_i[:, None] + hops + steps_j
                 matrix[
                     offsets[i] : offsets[i + 1], offsets[j] : offsets[j + 1]
                 ] = val
@@ -593,8 +602,13 @@ class HcTjRODataset(TorchDataset):
                 f"HcTjRODataset: {per_dataset_cams}"
             )
         available_cams = per_dataset_cams[0]
+        if not available_cams:
+            raise ValueError(
+                f"hc_tj datasets have no RGB/depth camera columns: "
+                f"{list(paths)}"
+            )
         if cam_names is None:
-            resolved_cams = available_cams or _DEFAULT_CAM_NAMES
+            resolved_cams = available_cams
         else:
             resolved_cams = tuple(cam_names)
             if not resolved_cams or len(set(resolved_cams)) != len(
@@ -640,20 +654,19 @@ class HcTjRODataset(TorchDataset):
             )
 
         observed_refs: set[str] = set()
-        if available_cams:
-            for path, ds in zip(paths, datasets, strict=True):
-                if len(ds.frame_dataset) > 0:
-                    first_cam = ds.frame_dataset.select_columns(
-                        [resolved_cams[0]]
-                    )[0][resolved_cams[0]]
-                    if (
-                        first_cam.pose is None
-                        or not first_cam.pose.parent_frame_id
-                    ):
-                        raise ValueError(
-                            f"Missing camera pose parent_frame_id in {path}"
-                        )
-                    observed_refs.add(first_cam.pose.parent_frame_id)
+        for path, ds in zip(paths, datasets, strict=True):
+            if len(ds.frame_dataset) > 0:
+                first_cam = ds.frame_dataset.select_columns(
+                    [resolved_cams[0]]
+                )[0][resolved_cams[0]]
+                if (
+                    first_cam.pose is None
+                    or not first_cam.pose.parent_frame_id
+                ):
+                    raise ValueError(
+                        f"Missing camera pose parent_frame_id in {path}"
+                    )
+                observed_refs.add(first_cam.pose.parent_frame_id)
         if len(observed_refs) > 1:
             raise ValueError(
                 "Cannot mix datasets with different robot reference frames in "
@@ -665,15 +678,12 @@ class HcTjRODataset(TorchDataset):
                     f"Dataset reference frame {sorted(observed_refs)} does "
                     f"not match expected {reference_frame!r}"
                 )
-            resolved_ref = reference_frame
-        elif observed_refs:
-            (resolved_ref,) = tuple(observed_refs)
-        else:
-            resolved_ref = (
-                _DEFAULT_REFERENCE_FRAME
-                if resolved_cams == _DEFAULT_CAM_NAMES
-                else "base_link"
+            return resolved_cams, reference_frame
+        if not observed_refs:
+            raise ValueError(
+                "Cannot infer reference_frame from empty hc_tj datasets"
             )
+        (resolved_ref,) = tuple(observed_refs)
         return resolved_cams, resolved_ref
 
     @property

@@ -50,7 +50,7 @@ if str(_CONFIG_DIR) not in sys.path:
 # Importing hc_tj_mcap_profiles puts the repository root on sys.path.
 from hc_tj_mcap_profiles import (  # noqa: E402
     ARM_JOINT_NAMES,
-    CONFIG_ROBOT_PROFILES,
+    ROBOT_PROFILES,
     RobotProfile,
 )
 
@@ -155,14 +155,8 @@ def _resolve_dataset(dataset: str) -> DatasetSpec:
     """Resolve a registered config name into paths, profile, and joints."""
     # Config modules need torch/pytorch_kinematics, so import them lazily.
     import config_hc_tj_ro_dataset as ro_config
-    import config_hc_tj_task_progress_dataset as progress_config
-    import config_x1l_dataset as x1l_config
 
-    registry = {
-        **ro_config.dataset_config,
-        **progress_config.dataset_config,
-        **x1l_config.dataset_config,
-    }
+    registry = ro_config.hc_tj_dataset_registry()
     if dataset not in registry:
         raise ValueError(
             f"Unknown dataset {dataset!r}; available: {sorted(registry)}"
@@ -171,11 +165,9 @@ def _resolve_dataset(dataset: str) -> DatasetSpec:
     paths = ro_config._expand_ro_data_paths(entry["data_paths"])
     if not paths:
         raise FileNotFoundError(f"No RODataset under {entry['data_paths']}")
-    profile = CONFIG_ROBOT_PROFILES[entry["robot_type"]]
-    replay_joints = (
-        *tuple(entry["joint_names"]),
-        *tuple(entry.get("fk_joint_names", ())),
-    )
+    profile = ROBOT_PROFILES[entry["robot_type"]]
+    # Replay every stored body joint: model joints plus FK-only waist joints.
+    replay_joints = (*entry["joint_names"], *entry["fk_joint_names"])
     return DatasetSpec(paths, profile, replay_joints)
 
 

@@ -35,6 +35,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
     ACTION_HZ,
     HC_TJ_JOINT_NAMES,
+    X1L_JOINT_NAMES,
     X1L_WAIST_JOINT_NAMES,
     arm_actions,
     trim_elapsed_actions,
@@ -99,7 +100,13 @@ def _request(
 def _arm_metrics(
     prediction: np.ndarray, target: np.ndarray
 ) -> dict[str, float]:
-    error = arm_actions(prediction) - arm_actions(target)
+    return _error_metrics(arm_actions(prediction), arm_actions(target))
+
+
+def _error_metrics(
+    prediction: np.ndarray, target: np.ndarray
+) -> dict[str, float]:
+    error = prediction - target
     return {
         "mae_rad": float(np.mean(np.abs(error))),
         "rmse_rad": float(np.sqrt(np.mean(np.square(error)))),
@@ -187,8 +194,14 @@ def evaluate_hc_tj_inference_server(
     grad_cam_dir: Path | None = None,
     grad_cam_joint: int | None = None,
     grad_cam_step: int | None = None,
+    predict_waist: bool = False,
 ) -> dict[str, Any]:
-    """Call v1 and report protocol, accuracy, and latency metrics."""
+    """Call v1 and report protocol, accuracy, and latency metrics.
+
+    X1L datasets (with wrist camera columns) send all three cameras. A 16-DoF
+    X1L model also receives the measured waist as ``fk_joint_state``;
+    ``predict_waist`` evaluates a 20-DoF model instead.
+    """
     from robo_orchard_lab.dataset.hc_tj import HcTjRODataset
 
     if grad_cam_dir is None and (
@@ -202,13 +215,17 @@ def evaluate_hc_tj_inference_server(
     )
     features = dataset_info.get("features", {})
     is_x1l = "left_wrist" in features and "right_wrist" in features
-    joint_names = HC_TJ_JOINT_NAMES
+    if predict_waist and not is_x1l:
+        raise ValueError("predict_waist requires an X1L dataset")
+    joint_names = X1L_JOINT_NAMES if predict_waist else HC_TJ_JOINT_NAMES
     dataset = HcTjRODataset(
         paths=[str(dataset_path)],
         hist_steps=1,
         pred_steps=64,
         joint_names=joint_names,
-        fk_joint_names=X1L_WAIST_JOINT_NAMES if is_x1l else (),
+        fk_joint_names=(
+            X1L_WAIST_JOINT_NAMES if is_x1l and not predict_waist else ()
+        ),
         transforms=None,
     )
     reports = []
@@ -267,6 +284,15 @@ def evaluate_hc_tj_inference_server(
                 },
                 "arm": _arm_metrics(prediction, target),
                 "hands": _hand_metrics(prediction, target),
+                **(
+                    {
+                        "waist": _error_metrics(
+                            prediction[:, 16:], target[:, 16:]
+                        )
+                    }
+                    if predict_waist
+                    else {}
+                ),
                 "latency_ms": latency_s * 1000,
                 "server_inference_ms": float(payload["inference_ms"]),
                 "effective_action_steps": len(effective),
@@ -298,8 +324,13 @@ def main() -> None:
     parser.add_argument(
         "--grad-cam-joint",
         type=int,
-        choices=range(16),
+        choices=range(len(X1L_JOINT_NAMES)),
         help="Explain one joint (zero-based); default: all joints",
+    )
+    parser.add_argument(
+        "--predict-waist",
+        action="store_true",
+        help="Evaluate a 20-DoF X1L model that also predicts the waist",
     )
     parser.add_argument(
         "--grad-cam-step",
@@ -320,6 +351,7 @@ def main() -> None:
         args.grad_cam_dir,
         args.grad_cam_joint,
         args.grad_cam_step,
+        args.predict_waist,
     )
 
 

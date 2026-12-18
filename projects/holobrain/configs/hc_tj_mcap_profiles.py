@@ -45,7 +45,6 @@ from projects.holobrain.scripts.hc_tj_async_core import (  # noqa: E402
 
 __all__ = [
     "ARM_JOINT_NAMES",
-    "CONFIG_ROBOT_PROFILES",
     "CameraProfile",
     "DEFAULT_X1_JOINT_POSITIONS",
     "HOLOBRAIN_JOINT_NAMES",
@@ -53,8 +52,6 @@ __all__ = [
     "LIVE_ROBOT_PROFILES",
     "ROBOT_PROFILES",
     "RobotProfile",
-    "X1L_20DOF",
-    "X1L_20DOF_REAL",
     "X1L_JOINT_NAMES",
     "X1L_REAL",
     "X1L_WAIST_JOINT_NAMES",
@@ -172,11 +169,11 @@ class RobotProfile:
     configured) by name. Hand topic names are ordered right, left to match the
     two binary channels of the output. A binary hand joint can supply the
     output when the side-specific joint is absent. ``waist_joints`` are the
-    measured FK inputs for poses recorded in ``waist_parent`` (used by X1 to
-    project ``base_link`` head extrinsics into ``zhi_Link``) or for
-    ``base_link`` forward kinematics on X1L. ``predict_waist`` selects whether
-    the model additionally predicts ``waist_joints`` (20-DOF on X1L) instead
-    of holding their measured posture (16-DOF default). ``finger_links`` lists
+    measured waist positions: X1 uses them to project ``base_link`` head
+    extrinsics into ``waist_parent``'s child ``zhi_Link``; X1L uses them as
+    ``base_link`` FK inputs of ``waist_torso_link``. Whether the model also
+    predicts the waist is a model choice passed to :meth:`model_joint_names`
+    and :meth:`fk_joint_names`, not a profile field. ``finger_links`` lists
     end-effector URDF links per arm, right then left.
     """
 
@@ -201,9 +198,7 @@ class RobotProfile:
     waist_links: tuple[str, ...] = ()
     waist_torso_link: str | None = None
     record_waist_in_dataset: bool = False
-    predict_waist: bool = False
     waist_parent: str | None = None
-    auxiliary_topics: tuple[str, ...] = ()
     ownership_topic: str = "/status/control/ownership"
     control_joints: tuple[str, ...] = _X1_SOURCE_ORDER
     default_joint_positions: tuple[float, ...] | None = (
@@ -228,18 +223,32 @@ class RobotProfile:
         return (*HOLOBRAIN_JOINT_NAMES, *self.recorded_waist_joints)
 
     @property
-    def model_joint_names(self) -> tuple[str, ...]:
-        """Ordered joint names consumed and predicted by HoloBrain."""
-        if self.predict_waist:
-            return (*HOLOBRAIN_JOINT_NAMES, *self.waist_joints)
-        return HOLOBRAIN_JOINT_NAMES
+    def waist_fk_joints(self) -> tuple[str, ...]:
+        """Waist joints that move ``waist_torso_link`` in ``base_link`` FK."""
+        return self.waist_joints if self.waist_torso_link else ()
 
-    @property
-    def unpredicted_fk_joints(self) -> tuple[str, ...]:
-        """Waist joints needed for ``base_link`` FK when not predicted."""
-        if not self.predict_waist and self.waist_torso_link is not None:
-            return self.waist_joints
-        return ()
+    def model_joint_names(
+        self, predict_waist: bool = False
+    ) -> tuple[str, ...]:
+        """Return joint names consumed and predicted by HoloBrain.
+
+        Args:
+            predict_waist (bool, optional): Append :attr:`waist_fk_joints`
+                (X1L 20-DoF). Default is ``False`` (16-DoF).
+
+        Raises:
+            ValueError: If ``predict_waist`` is set on a profile without
+                ``base_link`` waist FK joints.
+        """
+        if not predict_waist:
+            return HOLOBRAIN_JOINT_NAMES
+        if not self.waist_fk_joints:
+            raise ValueError(f"profile {self.name} cannot predict the waist")
+        return (*HOLOBRAIN_JOINT_NAMES, *self.waist_fk_joints)
+
+    def fk_joint_names(self, predict_waist: bool = False) -> tuple[str, ...]:
+        """Return measured waist joints supplied only for FK (16-DoF X1L)."""
+        return () if predict_waist else self.waist_fk_joints
 
     @property
     def command_topics(self) -> tuple[str, str, str]:
@@ -339,21 +348,6 @@ X1_IO = replace(
 )
 
 
-def _x1_camera_to_robot(
-    message: Any, waist_positions: tuple[float, ...] | None
-) -> np.ndarray:
-    """Map head camera coordinates into zhi_Link using the measured waist."""
-    return x1_camera_to_zhi_transform(message, waist_positions=waist_positions)
-
-
-def _x1l_camera_to_robot(
-    message: Any, waist_positions: tuple[float, ...] | None
-) -> np.ndarray:
-    """Map X1L camera optical coordinates directly into ``base_link``."""
-    del waist_positions
-    return camera_to_base_transform(message)
-
-
 def _x1l_camera(column: str) -> CameraProfile:
     prefix = f"/observation/cameras/{column}"
     return CameraProfile(
@@ -368,7 +362,7 @@ def _x1l_camera(column: str) -> CameraProfile:
         # CameraInfo intrinsics are static per episode; extrinsics move.
         calibration_tolerance_ns=None,
         extrinsics_tolerance_ns=20_000_000,
-        stamped_pose=_x1l_camera_to_robot,
+        stamped_pose=camera_to_base_transform,
     )
 
 
@@ -386,17 +380,9 @@ X1L = replace(
     waist_links=_X1L_WAIST_LINKS,
     waist_torso_link="QG_Link",
     record_waist_in_dataset=True,
-    predict_waist=False,
-    waist_parent=None,
     control_joints=ARM_JOINT_NAMES + X1L_WAIST_JOINT_NAMES,
     default_joint_positions=None,
-    hand_command_mode=HandCommandMode.FINGERS_WITH_BINARY,
     finger_links=(("TCP_Link_R",), ("TCP_Link_L",)),
-)
-X1L_20DOF = replace(
-    X1L,
-    name="X1L_20DOF",
-    predict_waist=True,
 )
 
 
@@ -405,7 +391,7 @@ _X1_HEAD = replace(
     _OLD_HEAD,
     calibration=_HEAD_CAMERA_INFO,
     calibration_type=CAMERA_INFO,
-    stamped_pose=_x1_camera_to_robot,
+    stamped_pose=x1_camera_to_zhi_transform,
     json_fallback=_OLD_HEAD,
 )
 X1 = replace(
@@ -416,28 +402,15 @@ X1 = replace(
     waist_parent="base_link",
 )
 ROBOT_PROFILES = {p.name: p for p in (X1_IO, X1_OLD, X1, X1L)}
-CONFIG_ROBOT_PROFILES = {**ROBOT_PROFILES, X1L_20DOF.name: X1L_20DOF}
 
-X1_REAL = replace(
-    X1,
-    name="X1_REAL",
+_HC_TELEOP_COMMANDS = dict(
     joint_command="/hc_teleop/joint_cmd",
     right_hand="/hc_teleop/joint_cmd_finger_right",
     left_hand="/hc_teleop/joint_cmd_finger_left",
 )
-X1L_REAL = replace(
-    X1L,
-    name="X1L_REAL",
-    joint_command="/hc_teleop/joint_cmd",
-    right_hand="/hc_teleop/joint_cmd_finger_right",
-    left_hand="/hc_teleop/joint_cmd_finger_left",
-)
-X1L_20DOF_REAL = replace(
-    X1L_REAL,
-    name="X1L_20DOF_REAL",
-    predict_waist=True,
-)
-LIVE_ROBOT_PROFILES = {p.name: p for p in (X1_REAL, X1L_REAL, X1L_20DOF_REAL)}
+X1_REAL = replace(X1, name="X1_REAL", **_HC_TELEOP_COMMANDS)
+X1L_REAL = replace(X1L, name="X1L_REAL", **_HC_TELEOP_COMMANDS)
+LIVE_ROBOT_PROFILES = {p.name: p for p in (X1_REAL, X1L_REAL)}
 
 
 def resolve_profile(
@@ -467,7 +440,7 @@ def resolve_profile(
         if robot_type not in ("auto", profile.name):
             continue
         cameras = []
-        ignored = set(profile.auxiliary_topics)
+        ignored: set[str] = set()
         fallbacks = 0
         for camera in profile.cameras:
             if old := camera.json_fallback:

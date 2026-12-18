@@ -14,7 +14,12 @@
 # implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-"""HoloBrain hc_tj dataset configuration with task-progress targets."""
+"""HoloBrain hc_tj dataset entries with task-progress targets.
+
+Transforms come from ``config_hc_tj_ro_dataset.build_transforms``, which
+adds ``AddNormTaskProgress`` and its keys whenever an entry defines
+``count_taskprogress``.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +27,7 @@ from config_hc_tj_ro_dataset import (
     _build_datasets,
     _build_processors,
     _dataset,
-    build_transforms as _base_transforms,
+    build_transforms,
 )
 from dataset_factory import (
     processor_register,
@@ -49,35 +54,20 @@ dataset_config = {
 }
 
 
-def build_transforms(config, mode, data_config):
-    """Add task-progress targets to the base hc_tj transforms."""
-    from robo_orchard_lab.dataset.hc_tj import AddNormTaskProgress
-
-    transforms = _base_transforms(config, mode, data_config)
-    if mode not in ("training", "validation"):
-        return transforms
-    # The base pipeline starts with AddItems and ends with ItemSelection.
-    keys = ["task_progress", "task_progress_mask"]
-    if mode == "training":
-        transforms[0]["task_progress_loss_weight"] = config.get(
-            "task_progress_loss_weight", 0.2
-        )
-        keys.append("task_progress_loss_weight")
-    transforms[-1]["keys"] = transforms[-1]["keys"] + keys
-    progress = {
-        "type": AddNormTaskProgress,
-        "count_progress": data_config.get("count_taskprogress", False),
-    }
-    return [progress, *transforms]
-
-
 @train_dataset_register()
 @validation_dataset_register()
 def build_datasets(config, dataset_names, mode, **kwargs):
-    """Build the registered hc_tj training or validation dataset.
+    """Build the registered hc_tj task-progress dataset.
 
     Set config["pred_interval_dict"] to map episode-progress bounds to
     future strides. The task progress target still uses the source frame.
+    ``config["task_progress_loss_weight"]`` overrides the entry's weight.
+
+    Args:
+        config (dict): Experiment config.
+        dataset_names (list[str]): Requested names across all registries.
+        mode (str): ``"training"`` or ``"validation"``.
+        **kwargs: Ignored registry-adapter arguments.
     """
     return _build_datasets(
         config, dataset_names, mode, dataset_config, build_transforms
@@ -86,7 +76,13 @@ def build_datasets(config, dataset_names, mode, **kwargs):
 
 @processor_register()
 def build_processors(config, dataset_names, **kwargs):
-    """Build the hc_tj deployment processor when requested by name."""
+    """Build the hc_tj deployment processor when requested by name.
+
+    Args:
+        config (dict): Experiment config.
+        dataset_names (list[str]): Requested deploy dataset names.
+        **kwargs: Ignored registry-adapter arguments.
+    """
     return _build_processors(
         config, dataset_names, dataset_config, build_transforms
     )
